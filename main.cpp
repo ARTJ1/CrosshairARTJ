@@ -1,0 +1,4173 @@
+// main.cpp - Crosshair Overlay (PNG + shapes, profiles, hotkeys, settings UI)
+#include <windows.h>
+#include <windowsx.h>
+#include <winreg.h>
+#include <shellapi.h>
+#include <gdiplus.h>
+#include <commctrl.h>
+#include <shlwapi.h>
+#include <strsafe.h>
+#include <vector>
+#include <string>
+#include <fstream>
+#include <map>
+#include <cmath>
+#include <uxtheme.h>
+#pragma comment(lib, "uxtheme.lib")
+#pragma comment(lib, "Comctl32.lib")
+#include <dwmapi.h>
+#pragma comment(lib, "dwmapi.lib")
+
+#ifndef DWMWA_MICA_EFFECT
+#define DWMWA_MICA_EFFECT 38
+#endif
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
+#endif
+#ifndef DWMWCP_ROUND
+#define DWMWCP_ROUND 2
+#endif
+#ifndef DWMWCP_DONOTROUND
+#define DWMWCP_DONOTROUND 1
+#endif
+#ifndef DWMWCP_ROUND_SMALL
+#define DWMWCP_ROUND_SMALL 3
+#endif
+#ifndef DWMWA_SYSTEMBACKDROP_TYPE
+#define DWMWA_SYSTEMBACKDROP_TYPE 38
+#endif
+#ifndef DWMSBT_NONE
+#define DWMSBT_NONE 1
+#endif
+#ifndef DWMSBT_MAINWINDOW
+#define DWMSBT_MAINWINDOW 2
+#endif
+#ifndef MOD_NOREPEAT
+#define MOD_NOREPEAT 0x4000
+#endif
+
+#include "resource.h"
+
+// Live palette — dark navy dashboard / light warm SaaS (refs)
+struct UiPalette {
+    COLORREF bg, sidebar, surface, surface2, border;
+    COLORREF text, muted, sideText, sideMuted;
+    COLORREF accent, accentDim, accentHot, onPrimary, focus;
+    COLORREF previewBg, previewCell, danger, track, trackFill, thumb;
+    COLORREF navHover, ghostHot;
+};
+static UiPalette P = {};
+static bool g_uiThemeDark = true;
+static bool g_snapThemeDark = true;
+
+#define kColBg        (P.bg)
+#define kColSidebar   (P.sidebar)
+#define kColSurface   (P.surface)
+#define kColSurface2  (P.surface2)
+#define kColBorder    (P.border)
+#define kColText      (P.text)
+#define kColMuted     (P.muted)
+#define kColAccent    (P.accent)
+#define kColAccentDim (P.accentDim)
+#define kColAccentHot (P.accentHot)
+#define kColOnPrimary (P.onPrimary)
+#define kColFocus     (P.focus)
+#define kColPreviewBg (P.previewBg)
+#define kColDanger    (P.danger)
+#define kColTrack     (P.track)
+#define kColTrackFill (P.trackFill)
+#define kColThumb     (P.thumb)
+
+// Must match resources.rc: nav column width AND content host left edge
+static const int kSidebarDlgU = 156;
+
+enum class Mode { PNG, SHAPE };
+enum class ShapeType { DOT = 0, CROSS = 1, CIRCLE = 2, RING = 3, SMALL_CROSS = 4, TSHAPE = 5 };
+
+struct Settings {
+    Mode mode;
+    int pngIndex;
+    ShapeType shape;
+    COLORREF color;
+    int size;
+    int thickness;
+    int gap;
+    int opacity;
+    bool showOnStart;
+    bool followMonitor;
+    bool editMode;
+    bool rightHide;
+    int rmbHideDelay;
+    bool outlineEnabled;
+    COLORREF outlineColor;
+    int outlineThickness;
+    int offsetX;
+    int offsetY;
+};
+
+#pragma comment(lib, "gdiplus.lib")
+#pragma comment(lib, "Comctl32.lib")
+#pragma comment(lib, "Shlwapi.lib")
+#pragma comment(lib, "Shell32.lib")
+#pragma comment(lib, "Advapi32.lib")
+
+// --- Dark mode support (undocumented UxTheme) ---
+enum class PreferredAppMode {
+    Default = 0,
+    AllowDark = 1,
+    ForceDark = 2,
+    ForceLight = 3,
+    Max = 4
+};
+
+using FnSetPreferredAppMode = PreferredAppMode(WINAPI*)(PreferredAppMode appMode);
+using FnAllowDarkModeForWindow = BOOL(WINAPI*)(HWND hwnd, BOOL allow);
+
+static FnSetPreferredAppMode SetPreferredAppMode = nullptr;
+static FnAllowDarkModeForWindow AllowDarkModeForWindow = nullptr;
+
+static bool IsWindowsAppsLightMode()
+{
+    DWORD val = 1;
+    DWORD cb = sizeof(val);
+    LONG e = RegGetValueW(
+        HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        L"AppsUseLightTheme",
+        RRF_RT_REG_DWORD,
+        nullptr,
+        &val,
+        &cb);
+    if (e != ERROR_SUCCESS)
+        return false;
+    return val != 0;
+}
+
+static void InitDarkMode()
+{
+    HMODULE hUxTheme = LoadLibraryW(L"uxtheme.dll");
+    if (hUxTheme) {
+        SetPreferredAppMode = reinterpret_cast<FnSetPreferredAppMode>(
+            GetProcAddress(hUxTheme, MAKEINTRESOURCEA(135)));
+        AllowDarkModeForWindow = reinterpret_cast<FnAllowDarkModeForWindow>(
+            GetProcAddress(hUxTheme, MAKEINTRESOURCEA(133)));
+    }
+}
+
+using namespace Gdiplus;
+
+static void ApplyWindowStyles();
+static void PaintPreviewControl(HWND hPreview, HDC hdc,
+    bool isPng, int idx, COLORREF color, int size, int thickness, int gap, int opacity);
+static WNDPROC g_PreviewOrigProc;
+static LRESULT CALLBACK PreviewProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+static void SwitchTab(HWND hParent, int tabIndex);
+static void RegisterOverlayHotkeys();
+static void UnregisterOverlayHotkeys();
+static void CreateHotkeyHost(HINSTANCE hi);
+static LRESULT CALLBACK HotkeyHostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+static void GetProfileNameFromCombo(HWND hDlg, wchar_t* name, int cch);
+static unsigned ReadUIntFromIni(const wchar_t* section, const wchar_t* key, unsigned def);
+static std::wstring FormatHotkeyString(UINT mod, UINT vk);
+static void ApplySettingsWindowChrome(HWND hwnd, bool useDark);
+static void TryEnableWin11Styling(HWND hwnd, bool useDark);
+static void EnsureUiBrushes();
+static void ApplyUiTheme(bool dark);
+static bool IsOwnCheckId(int id);
+static bool GetOwnCheck(HWND h);
+static void SetOwnCheck(HWND h, bool on);
+static void RefreshOpenUiChrome();
+static void RestoreSettingsDialogSnapshot();
+static void UpdateHotkeyLabels(HWND hProfilesDlg);
+static void DestroyBehaviorTooltip();
+static void CycleCrosshairStyle();
+static INT_PTR CALLBACK HotkeyCapDlgProc(HWND dlg, UINT msg, WPARAM wParam, LPARAM lParam);
+static INT_PTR CALLBACK ColorPickerDlgProc(HWND dlg, UINT msg, WPARAM wParam, LPARAM lParam);
+static bool PickColorModern(HWND owner, COLORREF* inout);
+static void RenderOverlay();
+static void SaveSettingsToConfig();
+static void RefreshSettingsPreview(HWND hTabDlg);
+static void UpdateAppearanceControlEnable(HWND hDlg);
+static void PersistSettingsIfAllowed();
+static void ThemeControlTree(HWND root);
+static void UpdateNavSelection(HWND dlg, int index);
+static void LayoutSquarePresets(HWND hDlg);
+static void LayoutOffsetEdits(HWND hDlg);
+static void StyleSectionLabels(HWND hDlg);
+static void UpdateColorRailVisibility(HWND settings);
+static void DrawOwnerButton(DRAWITEMSTRUCT* dis);
+static void DrawOwnerCombo(DRAWITEMSTRUCT* dis);
+static bool TryRegisterHotkey(HWND hwnd, int id, UINT mod, UINT vk);
+static void EnsureSettingsTabs(HWND parent);
+static void RecreateSettingsTab(HWND parent, int index);
+static void PaintSettingsChrome(HWND dlg, HDC hdc);
+static void PaintTabDecor(HWND hDlg, HDC hdc);
+static int DlguToPxX(int dlgUnits);
+static int DlguToPxY(int dlgUnits);
+static void AttachPremiumControls(HWND root);
+static void FillRoundRectGdi(HDC hdc, const RECT& rc, int radius, COLORREF fill, COLORREF border);
+
+// ---------- Globals ----------
+HINSTANCE g_hInst = NULL;
+HWND g_hOverlay = NULL;
+HWND g_hHotkeyHost = NULL;
+HHOOK g_mouseHook = NULL;
+HWND g_hCurrentTab = NULL;
+static HWND g_hSettingsTabs[3] = {};
+static HWND g_hSettingsDlg = NULL;
+ULONG_PTR g_gdiToken = 0;
+bool g_visible = true;
+
+static HWND g_hBehaviorTooltip = NULL;
+static UINT g_capture_mod = 0, g_capture_vk = 0;
+static HHOOK g_hotkeyCapHook = NULL;
+static HWND g_hotkeyCapDlg = NULL;
+static bool g_settingsDialogOpen = false;
+static int g_settingsNav = 0;
+
+static bool g_draggingOverlay = false;
+static POINT g_dragStartPt = {};
+static int g_dragStartOffX = 0, g_dragStartOffY = 0;
+
+static HBRUSH g_brPanelDark = NULL;
+static HBRUSH g_brPanelLight = NULL;
+static HBRUSH g_brEditDark = NULL;
+static HBRUSH g_brEditLight = NULL;
+static HBRUSH g_brPreviewBg = NULL;
+static HBRUSH g_brSidebar = NULL;
+static HBRUSH g_brAccent = NULL;
+static HFONT g_fontUi = NULL;
+static HFONT g_fontUiBold = NULL;
+static HFONT g_fontUiSmall = NULL;
+static HFONT g_fontHeading = NULL;
+
+struct BtnAnimState {
+    float hover = 0.f;
+    float hoverTarget = 0.f;
+    bool tracking = false;
+    WNDPROC oldProc = nullptr;
+};
+static std::map<HWND, BtnAnimState> g_btnAnim;
+
+struct SliderState {
+    int minv = 0, maxv = 100, pos = 0;
+    bool dragging = false;
+    bool hover = false;
+    float hoverAnim = 0.f;
+    WNDPROC oldProc = nullptr;
+};
+static std::map<HWND, SliderState> g_sliders;
+
+static DWORD g_lastLivePreviewMs = 0;
+static bool g_livePreviewPending = false;
+static const UINT_PTR kLivePreviewTimer = 9101;
+
+static Settings g_settingsSnapshot;
+static UINT g_snapToggleMod = 0, g_snapToggleVk = 0, g_snapCycleMod = 0, g_snapCycleVk = 0;
+
+static Settings g_set;
+
+// built images loaded from resources
+static std::vector<Bitmap*> g_images;
+static std::vector<std::wstring> g_imageNames = { L"dot", L"cross", L"circle", L"ring", L"small_cross" };
+// SHAPE mode
+static std::vector<std::wstring> g_shapeNames = {
+    L"Dot", L"Cross", L"Circle", L"Ring", L"Small Cross", L"T-shape"
+};
+
+// profiles (name -> Settings)
+static std::vector<std::wstring> g_profileNames;
+
+// hotkeys: store as UINT modifiers + UINT vk in config; runtime RegisterHotKey IDs
+static const int HK_TOGGLE = 7001;
+static const int HK_CYCLE = 7002;
+static UINT g_toggle_mod = 0, g_toggle_vk = 0;
+static UINT g_cycle_mod = 0, g_cycle_vk = 0;
+
+static COLORREF LerpColor(COLORREF a, COLORREF b, float t)
+{
+    if (t < 0.f) t = 0.f;
+    if (t > 1.f) t = 1.f;
+    auto L = [&](int x, int y) { return (int)(x + (y - x) * t); };
+    return RGB(L(GetRValue(a), GetRValue(b)), L(GetGValue(a), GetGValue(b)), L(GetBValue(a), GetBValue(b)));
+}
+
+static void FillRoundRectCrisp(HDC hdc, const RECT& rc, int radius, COLORREF fill, COLORREF border)
+{
+    const int w = rc.right - rc.left;
+    const int h = rc.bottom - rc.top;
+    if (w <= 1 || h <= 1) return;
+    int rad = min(radius * 2, min(w, h));
+    HBRUSH br = CreateSolidBrush(fill);
+    HPEN pen = CreatePen(PS_SOLID, 1, border);
+    HGDIOBJ oldBr = SelectObject(hdc, br);
+    HGDIOBJ oldPen = SelectObject(hdc, pen);
+    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, rad, rad);
+    SelectObject(hdc, oldBr);
+    SelectObject(hdc, oldPen);
+    DeleteObject(br);
+    DeleteObject(pen);
+}
+
+// Soft AA roundrect — mem DC already cleared with parent color
+static void FillRoundRectGdi(HDC hdc, const RECT& rc, int radius, COLORREF fill, COLORREF border)
+{
+    FillRoundRectCrisp(hdc, rc, radius, fill, border);
+}
+
+static COLORREF ButtonClearColor(HWND hwnd, int id)
+{
+    if (id == IDC_NAV_APPEARANCE || id == IDC_NAV_BEHAVIOR || id == IDC_NAV_PROFILES)
+        return kColSidebar;
+    if (id == IDC_COLOR_BUTTON || id == IDC_OUTLINE_COLOR ||
+        (id >= IDC_PRESET_COLOR0 && id <= IDC_PRESET_COLOR5))
+        return kColSurface;
+    HWND p = hwnd ? GetParent(hwnd) : NULL;
+    for (int i = 0; i < 3; ++i) {
+        if (p && p == g_hSettingsTabs[i])
+            return kColSurface;
+    }
+    // Settings shell Save/Cancel sit on window bg; modals use surface fill
+    if (p == g_hSettingsDlg && (id == IDOK || id == IDCANCEL))
+        return kColBg;
+    return kColSurface;
+}
+
+static void HideComboDropButton(HWND hCombo);
+static LRESULT CALLBACK ComboChromeProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+static void ApplyWindowRoundRgn(HWND hwnd, int radius)
+{
+    if (!hwnd) return;
+    RECT wr{};
+    GetWindowRect(hwnd, &wr);
+    const int w = wr.right - wr.left;
+    const int h = wr.bottom - wr.top;
+    if (w <= 1 || h <= 1) return;
+    int rad = min(radius * 2, min(w, h));
+    HRGN rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, rad, rad);
+    SetWindowRgn(hwnd, rgn, TRUE);
+}
+
+static void ApplyWindowEllipseRgn(HWND hwnd)
+{
+    if (!hwnd) return;
+    RECT wr{};
+    GetWindowRect(hwnd, &wr);
+    const int w = wr.right - wr.left;
+    const int h = wr.bottom - wr.top;
+    if (w <= 1 || h <= 1) return;
+    HRGN rgn = CreateEllipticRgn(0, 0, w + 1, h + 1);
+    SetWindowRgn(hwnd, rgn, TRUE);
+}
+
+static void SuppressComboChromeChrome(HWND hCombo)
+{
+    if (!hCombo) return;
+    SetWindowTheme(hCombo, L"", L"");
+    LONG style = GetWindowLongW(hCombo, GWL_STYLE);
+    style &= ~(WS_BORDER | WS_DLGFRAME);
+    SetWindowLongW(hCombo, GWL_STYLE, style);
+    LONG_PTR ex = GetWindowLongPtrW(hCombo, GWL_EXSTYLE);
+    if (ex & (WS_EX_CLIENTEDGE | WS_EX_STATICEDGE | WS_EX_WINDOWEDGE)) {
+        SetWindowLongPtrW(hCombo, GWL_EXSTYLE,
+            ex & ~(WS_EX_CLIENTEDGE | WS_EX_STATICEDGE | WS_EX_WINDOWEDGE));
+    }
+    EnumChildWindows(hCombo, [](HWND child, LPARAM) -> BOOL {
+        ShowWindow(child, SW_HIDE);
+        MoveWindow(child, 0, 0, 0, 0, FALSE);
+        return TRUE;
+    }, 0);
+    ApplyWindowRoundRgn(hCombo, 12);
+    SetWindowPos(hCombo, NULL, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+
+static void HideComboDropButton(HWND hCombo)
+{
+    if (!hCombo) return;
+    SuppressComboChromeChrome(hCombo);
+    if (GetPropW(hCombo, L"ComboChrome")) return;
+    WNDPROC prev = (WNDPROC)SetWindowLongPtrW(hCombo, GWLP_WNDPROC, (LONG_PTR)ComboChromeProc);
+    SetPropW(hCombo, L"ComboOldProc", (HANDLE)prev);
+    SetPropW(hCombo, L"ComboChrome", (HANDLE)1);
+}
+
+// Closed combo = one continuous rounded field; arrow inside; no system frame
+static LRESULT CALLBACK ComboChromeProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    WNDPROC old = (WNDPROC)GetPropW(hwnd, L"ComboOldProc");
+    auto paintFieldChrome = [&](HDC hdc) {
+        EnsureUiBrushes();
+        RECT rc; GetClientRect(hwnd, &rc);
+        const bool dropped = SendMessageW(hwnd, CB_GETDROPPEDSTATE, 0, 0) != 0;
+
+        // Parent tab surface under rounded field (no rectangular frame)
+        HBRUSH erase = CreateSolidBrush(kColSurface);
+        FillRect(hdc, &rc, erase);
+        DeleteObject(erase);
+
+        // Single continuous rounded body — chevron lives inside (also while list is open)
+        FillRoundRectCrisp(hdc, rc, 12, kColSurface2, kColSurface2);
+
+        wchar_t text[256] = {};
+        int sel = (int)SendMessageW(hwnd, CB_GETCURSEL, 0, 0);
+        if (sel >= 0)
+            SendMessageW(hwnd, CB_GETLBTEXT, sel, (LPARAM)text);
+        else
+            GetWindowTextW(hwnd, text, 256);
+
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, IsWindowEnabled(hwnd) ? kColText : kColMuted);
+        HFONT oldF = (HFONT)SelectObject(hdc, g_fontUi ? g_fontUi : GetStockObject(DEFAULT_GUI_FONT));
+        RECT tr = rc;
+        tr.left += 12;
+        tr.right -= 28;
+        DrawTextW(hdc, text, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        SelectObject(hdc, oldF);
+
+        const int cx = rc.right - 14;
+        const int cy = (rc.top + rc.bottom) / 2;
+        HPEN ap = CreatePen(PS_SOLID, 2, kColMuted);
+        HGDIOBJ oap = SelectObject(hdc, ap);
+        if (dropped) {
+            MoveToEx(hdc, cx - 4, cy + 2, NULL);
+            LineTo(hdc, cx, cy - 2);
+            LineTo(hdc, cx + 4, cy + 2);
+        }
+        else {
+            MoveToEx(hdc, cx - 4, cy - 2, NULL);
+            LineTo(hdc, cx, cy + 2);
+            LineTo(hdc, cx + 4, cy - 2);
+        }
+        SelectObject(hdc, oap);
+        DeleteObject(ap);
+    };
+    switch (msg) {
+    case WM_PAINT:
+    {
+        // Never let system paint the field — list popup is a separate HWND
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hwnd, &ps);
+        paintFieldChrome(hdc);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        return TRUE;
+    case WM_NCPAINT:
+        return 0;
+    case WM_NCCALCSIZE:
+        if (wParam) return 0; // client == window, no system border band
+        break;
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONUP:
+    case WM_LBUTTONDBLCLK:
+    case WM_KEYDOWN:
+    case WM_KEYUP:
+    {
+        LRESULT lr = old ? CallWindowProcW(old, hwnd, msg, wParam, lParam)
+                         : DefWindowProcW(hwnd, msg, wParam, lParam);
+        EnumChildWindows(hwnd, [](HWND child, LPARAM) -> BOOL {
+            ShowWindow(child, SW_HIDE);
+            MoveWindow(child, 0, 0, 0, 0, FALSE);
+            return TRUE;
+        }, 0);
+        InvalidateRect(hwnd, NULL, FALSE);
+        return lr;
+    }
+    case WM_SIZE:
+    case WM_WINDOWPOSCHANGED:
+    {
+        LRESULT lr = old ? CallWindowProcW(old, hwnd, msg, wParam, lParam)
+                         : DefWindowProcW(hwnd, msg, wParam, lParam);
+        EnumChildWindows(hwnd, [](HWND child, LPARAM) -> BOOL {
+            ShowWindow(child, SW_HIDE);
+            MoveWindow(child, 0, 0, 0, 0, FALSE);
+            return TRUE;
+        }, 0);
+        ApplyWindowRoundRgn(hwnd, 12);
+        InvalidateRect(hwnd, NULL, FALSE);
+        return lr;
+    }
+    case WM_PRINTCLIENT:
+        paintFieldChrome((HDC)wParam);
+        return 0;
+    case WM_NCDESTROY:
+        RemovePropW(hwnd, L"ComboOldProc");
+        RemovePropW(hwnd, L"ComboChrome");
+        break;
+    default:
+        break;
+    }
+    return old ? CallWindowProcW(old, hwnd, msg, wParam, lParam) : DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+static HANDLE g_fontMem[3] = {};
+
+static void LoadBundledFonts()
+{
+    auto load = [](int resId) -> HANDLE {
+        HRSRC hrs = FindResourceW(g_hInst, MAKEINTRESOURCEW(resId), RT_RCDATA);
+        if (!hrs) return NULL;
+        HGLOBAL hg = LoadResource(g_hInst, hrs);
+        if (!hg) return NULL;
+        void* p = LockResource(hg);
+        DWORD n = SizeofResource(g_hInst, hrs);
+        if (!p || !n) return NULL;
+        DWORD installed = 0;
+        return AddFontMemResourceEx(p, n, 0, &installed);
+    };
+    g_fontMem[0] = load(IDR_FONT_INTER_REG);
+    g_fontMem[1] = load(IDR_FONT_INTER_MED);
+    g_fontMem[2] = load(IDR_FONT_INTER_SB);
+}
+
+static bool IsOwnCheckId(int id)
+{
+    return id == IDC_SHOWONSTART || id == IDC_FOLLOW || id == IDC_EDITMODE ||
+        id == IDC_RIGHTHIDE || id == IDC_OUTLINE_CHECK;
+}
+
+static bool GetOwnCheck(HWND h)
+{
+    return h && GetWindowLongPtrW(h, GWLP_USERDATA) != 0;
+}
+
+static void SetOwnCheck(HWND h, bool on)
+{
+    if (!h) return;
+    SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)(on ? 1 : 0));
+    InvalidateRect(h, NULL, FALSE);
+}
+
+static void ApplyUiTheme(bool dark)
+{
+    g_uiThemeDark = dark;
+    // SaaS charcoal + coral — depth via tone shift, not strokes; not teal/purple/brown
+    const COLORREF accent = RGB(232, 93, 76);      // #E85D4C
+    const COLORREF accentDim = RGB(201, 74, 59);   // #C94A3B
+    const COLORREF accentHot = RGB(255, 122, 106); // #FF7A6A
+    if (dark) {
+        P.bg          = RGB(20, 20, 24);   // #141418
+        P.sidebar     = RGB(16, 16, 20);   // #101014
+        P.surface     = RGB(30, 30, 36);   // #1E1E24
+        P.surface2    = RGB(42, 42, 50);   // #2A2A32
+        P.border      = RGB(46, 46, 54);   // #2E2E36 — near-invisible
+        P.text        = RGB(244, 244, 245);
+        P.muted       = RGB(154, 154, 163);
+        P.sideText    = RGB(244, 244, 245);
+        P.sideMuted   = RGB(130, 130, 140);
+        P.accent      = accent;
+        P.accentDim   = accentDim;
+        P.accentHot   = accentHot;
+        P.onPrimary   = RGB(255, 255, 255);
+        P.focus       = accent;
+        // Preview always dark for readable crosshair
+        P.previewBg   = RGB(16, 16, 20);
+        P.previewCell = RGB(42, 42, 50);
+        P.danger      = RGB(248, 113, 113);
+        P.track       = RGB(42, 42, 50);
+        P.trackFill   = accent;
+        P.thumb       = RGB(255, 255, 255);
+        P.navHover    = RGB(26, 26, 32);
+        P.ghostHot    = RGB(90, 90, 100);
+    }
+    else {
+        P.bg          = RGB(244, 244, 246); // #F4F4F6
+        P.sidebar     = RGB(16, 16, 20);    // dark brand column
+        P.surface     = RGB(255, 255, 255);
+        P.surface2    = RGB(238, 238, 241); // #EEEEF1
+        P.border      = RGB(226, 226, 232);
+        P.text        = RGB(28, 28, 32);
+        P.muted       = RGB(110, 110, 120);
+        P.sideText    = RGB(244, 244, 245);
+        P.sideMuted   = RGB(154, 154, 163);
+        P.accent      = accent;
+        P.accentDim   = accentDim;
+        P.accentHot   = accentHot;
+        P.onPrimary   = RGB(255, 255, 255);
+        P.focus       = accent;
+        P.previewBg   = RGB(16, 16, 20);
+        P.previewCell = RGB(42, 42, 50);
+        P.danger      = RGB(220, 38, 38);
+        P.track       = RGB(226, 226, 232);
+        P.trackFill   = accent;
+        P.thumb       = RGB(255, 255, 255);
+        P.navHover    = RGB(26, 26, 32);
+        P.ghostHot    = RGB(160, 160, 168);
+    }
+
+    auto kill = [](HBRUSH& b) { if (b) { DeleteObject(b); b = NULL; } };
+    kill(g_brPanelDark);
+    kill(g_brPanelLight);
+    kill(g_brEditDark);
+    kill(g_brEditLight);
+    kill(g_brPreviewBg);
+    kill(g_brSidebar);
+    kill(g_brAccent);
+
+    g_brPanelDark = CreateSolidBrush(P.bg);
+    g_brPanelLight = CreateSolidBrush(P.surface);
+    g_brEditDark = CreateSolidBrush(P.surface2);
+    g_brEditLight = CreateSolidBrush(P.surface2);
+    g_brPreviewBg = CreateSolidBrush(P.previewBg);
+    g_brSidebar = CreateSolidBrush(P.sidebar);
+    g_brAccent = CreateSolidBrush(P.accent);
+
+    if (SetPreferredAppMode) {
+        SetPreferredAppMode(dark ? PreferredAppMode::ForceDark : PreferredAppMode::ForceLight);
+    }
+}
+
+static void RefreshOpenUiChrome()
+{
+    if (!g_hSettingsDlg || !IsWindow(g_hSettingsDlg)) return;
+    ApplySettingsWindowChrome(g_hSettingsDlg, g_uiThemeDark);
+    ThemeControlTree(g_hSettingsDlg);
+    for (int i = 0; i < 3; ++i) {
+        if (g_hSettingsTabs[i] && IsWindow(g_hSettingsTabs[i])) {
+            TryEnableWin11Styling(g_hSettingsTabs[i], g_uiThemeDark);
+            ThemeControlTree(g_hSettingsTabs[i]);
+            InvalidateRect(GetDlgItem(g_hSettingsTabs[i], IDC_THEME_DARK), NULL, FALSE);
+            InvalidateRect(GetDlgItem(g_hSettingsTabs[i], IDC_THEME_LIGHT), NULL, FALSE);
+            // Font/theme can reset edit formatting — re-center + re-square
+            LayoutOffsetEdits(g_hSettingsTabs[i]);
+            StyleSectionLabels(g_hSettingsTabs[i]);
+        }
+    }
+    if (g_hSettingsDlg) {
+        LayoutSquarePresets(g_hSettingsDlg);
+        UpdateColorRailVisibility(g_hSettingsDlg);
+    }
+    RedrawWindow(g_hSettingsDlg, NULL, NULL,
+        RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN);
+}
+
+static void EnsureUiBrushes()
+{
+    if (!g_brPanelDark)
+        ApplyUiTheme(g_uiThemeDark);
+
+    auto makeFont = [](int px, int weight, const wchar_t* face) -> HFONT {
+        HFONT hf = CreateFontW(px, 0, 0, 0, weight, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, VARIABLE_PITCH | FF_SWISS, face);
+        if (!hf) return NULL;
+        LOGFONTW lf{};
+        if (GetObjectW(hf, sizeof(lf), &lf) == sizeof(lf)) {
+            if (_wcsicmp(lf.lfFaceName, face) != 0) {
+                if (_wcsnicmp(lf.lfFaceName, L"Inter", 5) != 0) {
+                    DeleteObject(hf);
+                    return NULL;
+                }
+            }
+        }
+        return hf;
+    };
+    if (!g_fontUi) {
+        g_fontUi = makeFont(-13, 500, L"Inter");
+        if (!g_fontUi) g_fontUi = makeFont(-13, FW_NORMAL, L"Inter Medium");
+        if (!g_fontUi) g_fontUi = makeFont(-13, FW_NORMAL, L"Segoe UI");
+    }
+    if (!g_fontUiBold) {
+        g_fontUiBold = makeFont(-13, 600, L"Inter");
+        if (!g_fontUiBold) g_fontUiBold = makeFont(-13, FW_NORMAL, L"Inter SemiBold");
+        if (!g_fontUiBold) g_fontUiBold = makeFont(-13, FW_SEMIBOLD, L"Segoe UI Semibold");
+    }
+    if (!g_fontUiSmall) {
+        g_fontUiSmall = makeFont(-11, 400, L"Inter");
+        if (!g_fontUiSmall) g_fontUiSmall = makeFont(-11, FW_NORMAL, L"Segoe UI");
+    }
+    if (!g_fontHeading) {
+        g_fontHeading = makeFont(-22, 600, L"Inter");
+        if (!g_fontHeading) g_fontHeading = makeFont(-22, FW_NORMAL, L"Inter SemiBold");
+        if (!g_fontHeading) g_fontHeading = makeFont(-22, FW_SEMIBOLD, L"Segoe UI Semibold");
+    }
+}
+
+// CRITICAL: dialog units must use MapDialogRect (dialog font), NOT GetDialogBaseUnits.
+// Wrong conversion made the painted sidebar wider/narrower than controls → footer cutout.
+static void MapDlgU(HWND dlg, RECT* rc)
+{
+    if (dlg) MapDialogRect(dlg, rc);
+    else {
+        rc->left = MulDiv(rc->left, LOWORD(GetDialogBaseUnits()), 4);
+        rc->right = MulDiv(rc->right, LOWORD(GetDialogBaseUnits()), 4);
+        rc->top = MulDiv(rc->top, HIWORD(GetDialogBaseUnits()), 8);
+        rc->bottom = MulDiv(rc->bottom, HIWORD(GetDialogBaseUnits()), 8);
+    }
+}
+
+static int SidebarWidthPx(HWND dlg)
+{
+    RECT u = { 0, 0, kSidebarDlgU, 1 };
+    MapDlgU(dlg, &u);
+    return u.right;
+}
+
+static int DlguToPxX(int dlgUnits)
+{
+    // Legacy fallback only — prefer MapDlgU / SidebarWidthPx with a dialog HWND
+    return MulDiv(dlgUnits, LOWORD(GetDialogBaseUnits()), 4);
+}
+static int DlguToPxY(int dlgUnits)
+{
+    return MulDiv(dlgUnits, HIWORD(GetDialogBaseUnits()), 8);
+}
+
+static LRESULT CALLBACK AnimButtonProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    auto it = g_btnAnim.find(hwnd);
+    if (it == g_btnAnim.end())
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    BtnAnimState& st = it->second;
+
+    switch (msg) {
+    case WM_ERASEBKGND: {
+        EnsureUiBrushes();
+        RECT rc; GetClientRect(hwnd, &rc);
+        HBRUSH br = CreateSolidBrush(ButtonClearColor(hwnd, GetDlgCtrlID(hwnd)));
+        FillRect((HDC)wParam, &rc, br);
+        DeleteObject(br);
+        return TRUE;
+    }
+    case WM_MOUSEMOVE:
+        if (!st.tracking) {
+            TRACKMOUSEEVENT tme = { sizeof(tme) };
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = hwnd;
+            TrackMouseEvent(&tme);
+            st.tracking = true;
+        }
+        if (st.hover < 1.f) {
+            st.hover = 1.f;
+            st.hoverTarget = 1.f;
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        break;
+    case WM_MOUSELEAVE:
+        st.tracking = false;
+        st.hover = 0.f;
+        st.hoverTarget = 0.f;
+        InvalidateRect(hwnd, NULL, FALSE);
+        break;
+    case WM_TIMER:
+        KillTimer(hwnd, wParam);
+        return 0;
+    case WM_NCDESTROY:
+        KillTimer(hwnd, 77);
+        {
+            WNDPROC old = st.oldProc;
+            g_btnAnim.erase(it);
+            if (old) return CallWindowProcW(old, hwnd, msg, wParam, lParam);
+        }
+        return 0;
+    default:
+        break;
+    }
+    return CallWindowProcW(st.oldProc, hwnd, msg, wParam, lParam);
+}
+
+static void PaintCustomSlider(HWND hwnd, SliderState& st)
+{
+    RECT rc; GetClientRect(hwnd, &rc);
+    PAINTSTRUCT ps;
+    HDC hdc = BeginPaint(hwnd, &ps);
+
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, max(1, rc.right), max(1, rc.bottom));
+    HBITMAP oldBmp = (HBITMAP)SelectObject(mem, bmp);
+
+    HBRUSH bg = CreateSolidBrush(kColSurface);
+    FillRect(mem, &rc, bg);
+    DeleteObject(bg);
+
+    const int trackH = 5;
+    const int cy = (rc.top + rc.bottom) / 2;
+    RECT track = { rc.left + 10, cy - trackH / 2, rc.right - 10, cy + trackH / 2 };
+    FillRoundRectCrisp(mem, track, 3, kColTrack, kColTrack);
+
+    float t = 0.f;
+    if (st.maxv > st.minv)
+        t = (float)(st.pos - st.minv) / (float)(st.maxv - st.minv);
+    int fillR = track.left + (int)((track.right - track.left) * t + 0.5f);
+    if (st.pos > st.minv) {
+        RECT fill = track;
+        fill.right = max(fill.left + 6, fillR);
+        FillRoundRectCrisp(mem, fill, 3, kColTrackFill, kColTrackFill);
+    }
+
+    const int thumbR = (st.dragging || st.hover) ? 8 : 7;
+    int tx = track.left + (int)((track.right - track.left) * t + 0.5f);
+    if (tx < track.left) tx = track.left;
+    if (tx > track.right) tx = track.right;
+
+    // Pure GDI ellipse — no GDI+ alloc per paint (keeps drag snappy)
+    HBRUSH thumbBr = CreateSolidBrush(kColThumb);
+    HPEN ring = CreatePen(PS_SOLID, 2, kColAccent);
+    HGDIOBJ oldBr = SelectObject(mem, thumbBr);
+    HGDIOBJ oldPen = SelectObject(mem, ring);
+    Ellipse(mem, tx - thumbR, cy - thumbR, tx + thumbR, cy + thumbR);
+    SelectObject(mem, oldBr);
+    SelectObject(mem, oldPen);
+    DeleteObject(thumbBr);
+    DeleteObject(ring);
+
+    BitBlt(hdc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    EndPaint(hwnd, &ps);
+}
+
+static int SliderPosFromX(HWND hwnd, SliderState& st, int x)
+{
+    RECT rc; GetClientRect(hwnd, &rc);
+    int left = rc.left + 10, right = rc.right - 10;
+    float t = (float)(x - left) / (float)max(1, right - left);
+    if (t < 0.f) t = 0.f;
+    if (t > 1.f) t = 1.f;
+    return st.minv + (int)((st.maxv - st.minv) * t + 0.5f);
+}
+
+static LRESULT CALLBACK CustomSliderProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    auto it = g_sliders.find(hwnd);
+    if (it == g_sliders.end())
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    SliderState& st = it->second;
+
+    switch (msg) {
+    case TBM_SETRANGE:
+        st.minv = (int)LOWORD(lParam);
+        st.maxv = (int)HIWORD(lParam);
+        if (st.pos < st.minv) st.pos = st.minv;
+        if (st.pos > st.maxv) st.pos = st.maxv;
+        InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    case TBM_SETPOS:
+        st.pos = (int)lParam;
+        if (st.pos < st.minv) st.pos = st.minv;
+        if (st.pos > st.maxv) st.pos = st.maxv;
+        InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    case TBM_GETPOS:
+        return st.pos;
+    case WM_ERASEBKGND:
+        return TRUE;
+    case WM_PAINT:
+        PaintCustomSlider(hwnd, st);
+        return 0;
+    case WM_LBUTTONDOWN:
+        SetFocus(hwnd);
+        SetCapture(hwnd);
+        st.dragging = true;
+        st.hover = true;
+        st.pos = SliderPosFromX(hwnd, st, GET_X_LPARAM(lParam));
+        InvalidateRect(hwnd, NULL, FALSE);
+        SendMessageW(GetParent(hwnd), WM_HSCROLL, MAKEWPARAM(TB_THUMBTRACK, st.pos), (LPARAM)hwnd);
+        return 0;
+    case WM_MOUSEMOVE: {
+        if (!st.hover && !st.dragging) {
+            TRACKMOUSEEVENT tme = { sizeof(tme) };
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = hwnd;
+            TrackMouseEvent(&tme);
+            st.hover = true;
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        // Safety: button released while captured but UP missed (lost focus / leave)
+        if (st.dragging && (wParam & MK_LBUTTON) == 0) {
+            st.dragging = false;
+            st.hover = false;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            SendMessageW(GetParent(hwnd), WM_HSCROLL, MAKEWPARAM(TB_ENDTRACK, st.pos), (LPARAM)hwnd);
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
+        if (st.dragging) {
+            st.pos = SliderPosFromX(hwnd, st, GET_X_LPARAM(lParam));
+            InvalidateRect(hwnd, NULL, FALSE);
+            SendMessageW(GetParent(hwnd), WM_HSCROLL, MAKEWPARAM(TB_THUMBTRACK, st.pos), (LPARAM)hwnd);
+        }
+        return 0;
+    }
+    case WM_LBUTTONUP:
+    case WM_RBUTTONUP:
+        if (st.dragging || GetCapture() == hwnd) {
+            st.dragging = false;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            SendMessageW(GetParent(hwnd), WM_HSCROLL, MAKEWPARAM(TB_ENDTRACK, st.pos), (LPARAM)hwnd);
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        return 0;
+    case WM_CAPTURECHANGED:
+        if (st.dragging) {
+            st.dragging = false;
+            SendMessageW(GetParent(hwnd), WM_HSCROLL, MAKEWPARAM(TB_ENDTRACK, st.pos), (LPARAM)hwnd);
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        return 0;
+    case WM_MOUSELEAVE:
+        if (!st.dragging) {
+            st.hover = false;
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        return 0;
+    case WM_KILLFOCUS:
+        if (st.dragging) {
+            st.dragging = false;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            SendMessageW(GetParent(hwnd), WM_HSCROLL, MAKEWPARAM(TB_ENDTRACK, st.pos), (LPARAM)hwnd);
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        break;
+    case WM_TIMER:
+        KillTimer(hwnd, wParam);
+        return 0;
+    case WM_NCDESTROY:
+        if (GetCapture() == hwnd) ReleaseCapture();
+        KillTimer(hwnd, 78);
+        {
+            WNDPROC old = st.oldProc;
+            g_sliders.erase(it);
+            if (old) return CallWindowProcW(old, hwnd, msg, wParam, lParam);
+        }
+        return 0;
+    default:
+        break;
+    }
+    if (msg == WM_PRINTCLIENT || msg == WM_NCPAINT)
+        return 0;
+    return CallWindowProcW(st.oldProc, hwnd, msg, wParam, lParam);
+}
+
+static void AttachPremiumControls(HWND root)
+{
+    if (!root) return;
+    EnumChildWindows(root, [](HWND h, LPARAM) -> BOOL {
+        wchar_t cls[64] = {};
+        GetClassNameW(h, cls, 64);
+        LONG style = GetWindowLongW(h, GWL_STYLE);
+
+        if (_wcsicmp(cls, L"msctls_trackbar32") == 0) {
+            if (g_sliders.find(h) == g_sliders.end()) {
+                SliderState st;
+                st.oldProc = (WNDPROC)SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)CustomSliderProc);
+                st.minv = 0; st.maxv = 100; st.pos = 0;
+                g_sliders[h] = st;
+                SetWindowTheme(h, L"", L"");
+                InvalidateRect(h, NULL, TRUE);
+            }
+        }
+        else if (_wcsicmp(cls, L"Button") == 0 && (style & BS_TYPEMASK) == BS_OWNERDRAW) {
+            if (g_btnAnim.find(h) == g_btnAnim.end()) {
+                BtnAnimState st;
+                st.oldProc = (WNDPROC)SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)AnimButtonProc);
+                g_btnAnim[h] = st;
+            }
+            const int id = GetDlgCtrlID(h);
+            const bool colorSwatch = (id == IDC_COLOR_BUTTON || id == IDC_OUTLINE_COLOR ||
+                (id >= IDC_PRESET_COLOR0 && id <= IDC_PRESET_COLOR5));
+            const bool isNav = (id == IDC_NAV_APPEARANCE || id == IDC_NAV_BEHAVIOR || id == IDC_NAV_PROFILES);
+            const bool isCheck = IsOwnCheckId(id);
+            if (colorSwatch)
+                ApplyWindowEllipseRgn(h);
+            else if (!isNav && !isCheck)
+                ApplyWindowRoundRgn(h, 8);
+        }
+        return TRUE;
+    }, 0);
+}
+
+static void ThemeControlTree(HWND root)
+{
+    if (!root) return;
+    EnumChildWindows(root, [](HWND h, LPARAM) -> BOOL {
+        wchar_t cls[64] = {};
+        GetClassNameW(h, cls, 64);
+        // Empty theme on Edit/Combo — system DarkMode_CFD paints muddy gray that breaks our palette
+        if (_wcsicmp(cls, L"Edit") == 0 || _wcsicmp(cls, L"ComboBox") == 0) {
+            SetWindowTheme(h, L"", L"");
+            LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+            if (ex & WS_EX_CLIENTEDGE) {
+                SetWindowLongPtrW(h, GWL_EXSTYLE, ex & ~WS_EX_CLIENTEDGE);
+                SetWindowPos(h, NULL, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE);
+            }
+            if (_wcsicmp(cls, L"ComboBox") == 0)
+                HideComboDropButton(h);
+        }
+        else if (_wcsicmp(cls, L"msctls_trackbar32") != 0) {
+            SetWindowTheme(h, g_uiThemeDark ? L"DarkMode_Explorer" : L"Explorer", NULL);
+        }
+
+        if (g_fontUi) SendMessageW(h, WM_SETFONT, (WPARAM)g_fontUi, TRUE);
+        return TRUE;
+    }, 0);
+    AttachPremiumControls(root);
+}
+
+static void CenterOffsetFormatRect(HWND h)
+{
+    if (!h) return;
+    EnsureUiBrushes();
+    TEXTMETRICW tm = {};
+    HDC hdc = GetDC(h);
+    HFONT old = (HFONT)SelectObject(hdc, g_fontUi ? g_fontUi : GetStockObject(DEFAULT_GUI_FONT));
+    GetTextMetricsW(hdc, &tm);
+    SelectObject(hdc, old);
+    ReleaseDC(h, hdc);
+    RECT fr{};
+    GetClientRect(h, &fr);
+    // Full width so ES_CENTER actually centers; pad vertically
+    int padY = max(0, (fr.bottom - fr.top - tm.tmHeight) / 2);
+    fr.top += padY;
+    fr.bottom = fr.top + tm.tmHeight;
+    SendMessageW(h, EM_SETRECT, 0, (LPARAM)&fr);
+}
+
+static LRESULT CALLBACK OffsetEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    WNDPROC old = (WNDPROC)GetPropW(hwnd, L"OffsetOldProc");
+    switch (msg) {
+    case WM_PAINT:
+    {
+        // Custom paint when unfocused OR hex field (hex must stay centered even while selected)
+        if (GetDlgCtrlID(hwnd) == IDC_COLOR_HEX || GetFocus() != hwnd) {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            RECT rc; GetClientRect(hwnd, &rc);
+            HBRUSH bg = CreateSolidBrush(kColSurface2);
+            FillRect(hdc, &rc, bg);
+            DeleteObject(bg);
+            HPEN pen = CreatePen(PS_SOLID, 1, kColBorder);
+            HGDIOBJ op = SelectObject(hdc, pen);
+            HGDIOBJ ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            Rectangle(hdc, rc.left, rc.top, rc.right, rc.bottom);
+            SelectObject(hdc, op);
+            SelectObject(hdc, ob);
+            DeleteObject(pen);
+            wchar_t buf[64] = {};
+            GetWindowTextW(hwnd, buf, 64);
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, kColText);
+            HFONT useF = (GetDlgCtrlID(hwnd) == IDC_COLOR_HEX && g_fontUiBold) ? g_fontUiBold
+                : (g_fontUi ? g_fontUi : (HFONT)GetStockObject(DEFAULT_GUI_FONT));
+            HFONT oldF = (HFONT)SelectObject(hdc, useF);
+            DrawTextW(hdc, buf, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(hdc, oldF);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        LRESULT lr = old ? CallWindowProcW(old, hwnd, msg, wParam, lParam) : DefWindowProcW(hwnd, msg, wParam, lParam);
+        HDC hdc = GetDC(hwnd);
+        RECT rc; GetClientRect(hwnd, &rc);
+        HPEN pen = CreatePen(PS_SOLID, 1, kColBorder);
+        HGDIOBJ op = SelectObject(hdc, pen);
+        HGDIOBJ ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        Rectangle(hdc, rc.left, rc.top, rc.right, rc.bottom);
+        SelectObject(hdc, op);
+        SelectObject(hdc, ob);
+        DeleteObject(pen);
+        ReleaseDC(hwnd, hdc);
+        return lr;
+    }
+    case WM_SETFOCUS:
+    {
+        LRESULT lr = old ? CallWindowProcW(old, hwnd, msg, wParam, lParam) : DefWindowProcW(hwnd, msg, wParam, lParam);
+        CenterOffsetFormatRect(hwnd);
+        InvalidateRect(hwnd, NULL, TRUE);
+        return lr;
+    }
+    case WM_KILLFOCUS:
+    {
+        LRESULT lr = old ? CallWindowProcW(old, hwnd, msg, wParam, lParam) : DefWindowProcW(hwnd, msg, wParam, lParam);
+        InvalidateRect(hwnd, NULL, TRUE);
+        return lr;
+    }
+    case WM_SETTEXT:
+    case WM_SETFONT:
+    {
+        LRESULT lr = old ? CallWindowProcW(old, hwnd, msg, wParam, lParam) : 0;
+        CenterOffsetFormatRect(hwnd);
+        InvalidateRect(hwnd, NULL, TRUE);
+        return lr;
+    }
+    case WM_SIZE:
+    {
+        LRESULT lr = old ? CallWindowProcW(old, hwnd, msg, wParam, lParam) : DefWindowProcW(hwnd, msg, wParam, lParam);
+        CenterOffsetFormatRect(hwnd);
+        return lr;
+    }
+    case WM_NCDESTROY:
+        RemovePropW(hwnd, L"OffsetOldProc");
+        break;
+    default:
+        break;
+    }
+    return old ? CallWindowProcW(old, hwnd, msg, wParam, lParam) : DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+static RECT g_colorRailCard = {};
+
+static void LayoutColorRail(HWND settings)
+{
+    if (!settings) return;
+    HWND prev = GetDlgItem(settings, IDC_PREVIEW);
+    if (!prev) return;
+
+    RECT pr{};
+    GetWindowRect(prev, &pr);
+    MapWindowPoints(NULL, settings, (LPPOINT)&pr, 2);
+
+    const int padX = 16;
+    const int padTop = 14;
+    const int padBot = 16;
+    const int sw = 24;
+    const int gap = 8;
+    const bool shapeMode = (g_set.mode == Mode::SHAPE);
+    const bool outlineOn = g_set.outlineEnabled;
+
+    const int cardL = pr.left;
+    const int cardR = pr.right;
+    const int cardT = pr.bottom + 14;
+    const int x0 = cardL + padX;
+    int y = cardT + padTop;
+    int contentBottom = y;
+
+    auto place = [&](int id, int x, int yy, int w, int h) {
+        HWND hwnd = GetDlgItem(settings, id);
+        if (!hwnd) return;
+        SetWindowPos(hwnd, NULL, x, yy, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        contentBottom = max(contentBottom, yy + h);
+    };
+
+    place(IDC_COLOR_TITLE, x0, y, cardR - cardL - 2 * padX, 18);
+    y += 22;
+
+    if (shapeMode) {
+        place(IDC_COLOR_BUTTON, x0, y, sw, sw);
+        ApplyWindowEllipseRgn(GetDlgItem(settings, IDC_COLOR_BUTTON));
+        int px = x0 + sw + 10;
+        const int ids[6] = {
+            IDC_PRESET_COLOR0, IDC_PRESET_COLOR1, IDC_PRESET_COLOR2,
+            IDC_PRESET_COLOR3, IDC_PRESET_COLOR4, IDC_PRESET_COLOR5
+        };
+        for (int i = 0; i < 6; ++i) {
+            place(ids[i], px, y, sw, sw);
+            ApplyWindowEllipseRgn(GetDlgItem(settings, ids[i]));
+            px += sw + gap;
+        }
+        y += sw + 12;
+    }
+
+    if (outlineOn) {
+        place(IDC_OUTLINE_COLOR_LBL, x0, y, cardR - cardL - 2 * padX, 16);
+        y += 20;
+        place(IDC_OUTLINE_COLOR, x0, y, sw, sw);
+        ApplyWindowEllipseRgn(GetDlgItem(settings, IDC_OUTLINE_COLOR));
+        y += sw + 4;
+    }
+
+    g_colorRailCard = { cardL, cardT, cardR, max(y, contentBottom) + padBot };
+    InvalidateRect(settings, &g_colorRailCard, FALSE);
+}
+
+static void LayoutSquarePresets(HWND hDlg)
+{
+    HWND shell = hDlg;
+    if (hDlg && GetParent(hDlg) == g_hSettingsDlg)
+        shell = g_hSettingsDlg;
+    if (!shell) shell = hDlg;
+    if (shell == g_hSettingsDlg || (shell && GetDlgItem(shell, IDC_PREVIEW)))
+        LayoutColorRail(shell);
+}
+
+static void UpdateColorRailVisibility(HWND settings)
+{
+    if (!settings) return;
+    const bool shapeMode = (g_set.mode == Mode::SHAPE);
+    const bool outlineOn = g_set.outlineEnabled;
+
+    RECT oldCard = g_colorRailCard;
+
+    auto show = [&](int id, bool vis) {
+        HWND h = GetDlgItem(settings, id);
+        if (h) ShowWindow(h, vis ? SW_SHOW : SW_HIDE);
+    };
+    show(IDC_COLOR_TITLE, TRUE);
+    show(IDC_COLOR_BUTTON, shapeMode);
+    for (int i = 0; i < 6; ++i)
+        show(IDC_PRESET_COLOR0 + i, shapeMode);
+    EnableWindow(GetDlgItem(settings, IDC_COLOR_BUTTON), shapeMode ? TRUE : FALSE);
+
+    show(IDC_OUTLINE_COLOR_LBL, outlineOn);
+    show(IDC_OUTLINE_COLOR, outlineOn);
+
+    LayoutColorRail(settings);
+    if (oldCard.right > oldCard.left)
+        InvalidateRect(settings, &oldCard, FALSE);
+    InvalidateRect(settings, &g_colorRailCard, FALSE);
+    InvalidateRect(settings, NULL, FALSE);
+}
+
+static void LayoutOffsetEdits(HWND hDlg)
+{
+    if (!hDlg) return;
+    EnsureUiBrushes();
+    TEXTMETRICW tm = {};
+    HDC hdc = GetDC(hDlg);
+    HFONT old = (HFONT)SelectObject(hdc, g_fontUi ? g_fontUi : GetStockObject(DEFAULT_GUI_FONT));
+    GetTextMetricsW(hdc, &tm);
+    SelectObject(hdc, old);
+    ReleaseDC(hDlg, hdc);
+    // Tight height ≈ font — single-line EDIT top-aligns in tall boxes
+    const int hEdit = tm.tmHeight + 8;
+
+    auto fix = [&](int id) {
+        HWND h = GetDlgItem(hDlg, id);
+        if (!h) return;
+        SetWindowTheme(h, L"", L"");
+        LONG style = GetWindowLongW(h, GWL_STYLE);
+        style |= ES_CENTER;
+        style &= ~WS_BORDER;
+        SetWindowLongW(h, GWL_STYLE, style);
+        LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        if (ex & WS_EX_CLIENTEDGE)
+            SetWindowLongPtrW(h, GWL_EXSTYLE, ex & ~WS_EX_CLIENTEDGE);
+
+        RECT r; GetWindowRect(h, &r);
+        MapWindowPoints(NULL, hDlg, (LPPOINT)&r, 2);
+        int cy = (r.top + r.bottom) / 2;
+        int w = max(52, r.right - r.left);
+        SetWindowPos(h, NULL, r.left, cy - hEdit / 2, w, hEdit,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        SendMessageW(h, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(0, 0));
+        CenterOffsetFormatRect(h);
+
+        if (!GetPropW(h, L"OffsetOldProc")) {
+            WNDPROC prev = (WNDPROC)SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)OffsetEditProc);
+            SetPropW(h, L"OffsetOldProc", (HANDLE)prev);
+        }
+        InvalidateRect(h, NULL, TRUE);
+    };
+    fix(IDC_OFFSETX_EDIT);
+    fix(IDC_OFFSETY_EDIT);
+}
+
+static void StyleSectionLabels(HWND hDlg)
+{
+    if (!hDlg) return;
+    if (HWND h = GetDlgItem(hDlg, IDC_PAGE_TITLE)) {
+        if (g_fontHeading) SendMessageW(h, WM_SETFONT, (WPARAM)g_fontHeading, TRUE);
+        else if (g_fontUiBold) SendMessageW(h, WM_SETFONT, (WPARAM)g_fontUiBold, TRUE);
+    }
+    if (HWND h = GetDlgItem(hDlg, IDC_PAGE_SUBTITLE)) {
+        if (g_fontUiSmall) SendMessageW(h, WM_SETFONT, (WPARAM)g_fontUiSmall, TRUE);
+    }
+    const int secs[] = {
+        IDC_SEC_SHAPE, IDC_SEC_DIMS, IDC_SEC_POS, IDC_SEC_OUTLINE,
+        IDC_SEC_THEME, IDC_SEC_OPTS, IDC_SEC_PROFILE, IDC_SEC_HOTKEY1, IDC_SEC_HOTKEY2
+    };
+    for (int id : secs) {
+        HWND h = GetDlgItem(hDlg, id);
+        if (!h) continue;
+        if (g_fontUiBold) SendMessageW(h, WM_SETFONT, (WPARAM)g_fontUiBold, TRUE);
+    }
+    // Field labels (Mode, Size, …) — small muted caps-feel
+    EnumChildWindows(hDlg, [](HWND h, LPARAM) -> BOOL {
+        wchar_t cls[32] = {};
+        GetClassNameW(h, cls, 32);
+        if (_wcsicmp(cls, L"Static") != 0) return TRUE;
+        int id = GetDlgCtrlID(h);
+        if (id == IDC_PAGE_TITLE || id == IDC_PAGE_SUBTITLE) return TRUE;
+        if (id >= IDC_SEC_SHAPE && id <= IDC_SEC_HOTKEY2) return TRUE;
+        if (id == IDC_SIZE_LABEL || id == IDC_THICK_LABEL || id == IDC_GAP_LABEL ||
+            id == IDC_OPACITY_LABEL || id == IDC_OUTLINE_LABEL || id == IDC_RMB_DELAY_LABEL ||
+            id == IDC_HOTKEY_TOGGLE_DISP || id == IDC_HOTKEY_CYCLE_DISP)
+            return TRUE;
+        if (g_fontUiSmall) SendMessageW(h, WM_SETFONT, (WPARAM)g_fontUiSmall, TRUE);
+        return TRUE;
+    }, 0);
+}
+
+static void UpdateNavSelection(HWND dlg, int index)
+{
+    g_settingsNav = index;
+    InvalidateRect(GetDlgItem(dlg, IDC_NAV_APPEARANCE), NULL, FALSE);
+    InvalidateRect(GetDlgItem(dlg, IDC_NAV_BEHAVIOR), NULL, FALSE);
+    InvalidateRect(GetDlgItem(dlg, IDC_NAV_PROFILES), NULL, FALSE);
+}
+
+static void PaintTabDecor(HWND hDlg, HDC hdc)
+{
+    // Opaque fill + subtle section hairlines (block rhythm like SaaS refs)
+    if (!hDlg || !hdc) return;
+    EnsureUiBrushes();
+    RECT rc; GetClientRect(hDlg, &rc);
+    FillRect(hdc, &rc, g_brPanelLight);
+
+    auto hair = [&](int yU) {
+        RECT u = { 16, yU, 364, yU + 1 };
+        MapDlgU(hDlg, &u);
+        HPEN pen = CreatePen(PS_SOLID, 1, kColBorder);
+        HGDIOBJ op = SelectObject(hdc, pen);
+        MoveToEx(hdc, u.left, u.top, NULL);
+        LineTo(hdc, u.right, u.top);
+        SelectObject(hdc, op);
+        DeleteObject(pen);
+    };
+    // Appearance section breaks (match resources.rc Y of section titles)
+    if (GetDlgItem(hDlg, IDC_SEC_DIMS)) {
+        hair(158);
+        hair(268);
+    }
+    else if (GetDlgItem(hDlg, IDC_SEC_OPTS)) {
+        hair(112);
+    }
+    else if (GetDlgItem(hDlg, IDC_SEC_HOTKEY1)) {
+        hair(112);
+        hair(172);
+    }
+}
+
+static void PaintSettingsChrome(HWND dlg, HDC hdc)
+{
+    EnsureUiBrushes();
+    RECT rc; GetClientRect(dlg, &rc);
+    FillRect(hdc, &rc, g_brPanelDark);
+
+    const int sideW = SidebarWidthPx(dlg);
+    RECT side = rc;
+    side.right = sideW;
+    FillRect(hdc, &side, g_brSidebar);
+
+    HWND host = GetDlgItem(dlg, IDC_CONTENT_HOST);
+    if (host) {
+        RECT hr; GetWindowRect(host, &hr);
+        MapWindowPoints(NULL, dlg, (LPPOINT)&hr, 2);
+        InflateRect(&hr, 14, 14);
+        FillRoundRectGdi(hdc, hr, 16, kColSurface, kColSurface);
+    }
+
+    // Color rail card — sized by LayoutColorRail so all swatches sit inside
+    if (g_colorRailCard.right > g_colorRailCard.left && g_colorRailCard.bottom > g_colorRailCard.top) {
+        // No border frame — solid rounded block only
+        FillRoundRectGdi(hdc, g_colorRailCard, 16, kColSurface, kColSurface);
+    }
+
+    // Soft rounded brand tile
+    RECT logo = { 22, 24, 52, 54 };
+    FillRoundRectGdi(hdc, logo, 12, kColAccent, kColAccent);
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, kColOnPrimary);
+    HFONT oldF = (HFONT)SelectObject(hdc, g_fontUiBold ? g_fontUiBold : GetStockObject(DEFAULT_GUI_FONT));
+    DrawTextW(hdc, L"C", -1, &logo, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SetTextColor(hdc, P.sideText);
+    RECT brc = { 62, 24, sideW - 12, 54 };
+    if (g_fontHeading) SelectObject(hdc, g_fontHeading);
+    DrawTextW(hdc, L"Crosshair", -1, &brc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(hdc, oldF);
+}
+
+static void DrawOwnerCombo(DRAWITEMSTRUCT* dis)
+{
+    if (!dis || !dis->hwndItem) return;
+    EnsureUiBrushes();
+    const int bw = dis->rcItem.right - dis->rcItem.left;
+    const int bh = dis->rcItem.bottom - dis->rcItem.top;
+    if (bw <= 0 || bh <= 0) return;
+
+    const bool selected = (dis->itemState & ODS_SELECTED) != 0;
+    const bool disabled = (dis->itemState & ODS_DISABLED) != 0;
+    const bool isEdit = (dis->itemState & ODS_COMBOBOXEDIT) != 0 || dis->itemID == (UINT)-1;
+
+    HDC mem = CreateCompatibleDC(dis->hDC);
+    HBITMAP bmp = CreateCompatibleBitmap(dis->hDC, bw, bh);
+    HBITMAP oldBmp = (HBITMAP)SelectObject(mem, bmp);
+    RECT local = { 0, 0, bw, bh };
+
+    COLORREF bg = kColSurface2;
+    COLORREF fg = disabled ? kColMuted : kColText;
+    if (selected && !isEdit) {
+        bg = kColAccent;
+        fg = kColOnPrimary;
+    }
+    else if (selected && isEdit) {
+        // Focused closed field — soft accent wash, not Windows blue
+        bg = LerpColor(kColSurface2, kColAccent, 0.22f);
+    }
+
+    HBRUSH br = CreateSolidBrush(bg);
+    FillRect(mem, &local, br);
+    DeleteObject(br);
+    // Closed-field chrome (rounded + chevron) is painted by ComboChromeProc
+
+    wchar_t text[256] = {};
+    if (isEdit) {
+        // Text also drawn by ComboChrome when closed; keep list-item path below
+        int sel = (int)SendMessageW(dis->hwndItem, CB_GETCURSEL, 0, 0);
+        if (sel >= 0)
+            SendMessageW(dis->hwndItem, CB_GETLBTEXT, sel, (LPARAM)text);
+        else
+            GetWindowTextW(dis->hwndItem, text, 256);
+    }
+    else if (dis->itemID != (UINT)-1) {
+        SendMessageW(dis->hwndItem, CB_GETLBTEXT, dis->itemID, (LPARAM)text);
+    }
+
+    if (!isEdit) {
+        SetBkMode(mem, TRANSPARENT);
+        SetTextColor(mem, fg);
+        HFONT oldF = (HFONT)SelectObject(mem, g_fontUi ? g_fontUi : GetStockObject(DEFAULT_GUI_FONT));
+        RECT tr = local;
+        tr.left += 12;
+        tr.right -= 10;
+        DrawTextW(mem, text, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        SelectObject(mem, oldF);
+    }
+
+    BitBlt(dis->hDC, dis->rcItem.left, dis->rcItem.top, bw, bh, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+}
+
+static void DrawOwnerButton(DRAWITEMSTRUCT* dis)
+{
+    if (!dis) return;
+    EnsureUiBrushes();
+    const int id = (int)dis->CtlID;
+    const bool isNav = (id == IDC_NAV_APPEARANCE || id == IDC_NAV_BEHAVIOR || id == IDC_NAV_PROFILES);
+    const bool selected =
+        (id == IDC_NAV_APPEARANCE && g_settingsNav == 0) ||
+        (id == IDC_NAV_BEHAVIOR && g_settingsNav == 1) ||
+        (id == IDC_NAV_PROFILES && g_settingsNav == 2);
+    const bool themeDarkBtn = (id == IDC_THEME_DARK);
+    const bool themeLightBtn = (id == IDC_THEME_LIGHT);
+    const bool themeSelected =
+        (themeDarkBtn && g_uiThemeDark) || (themeLightBtn && !g_uiThemeDark);
+    const bool primary = (id == IDOK) || themeSelected;
+    const bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+    const bool danger = (id == IDC_RESET_DEFAULTS || id == IDC_PROFILE_DELETE ||
+        id == IDC_HOTKEY_TOGGLE_CLEAR || id == IDC_HOTKEY_CYCLE_CLEAR);
+    const bool colorSwatch = (id == IDC_COLOR_BUTTON || id == IDC_OUTLINE_COLOR ||
+        (id >= IDC_PRESET_COLOR0 && id <= IDC_PRESET_COLOR5));
+
+    float hover = 0.f;
+    auto it = g_btnAnim.find(dis->hwndItem);
+    if (it != g_btnAnim.end()) hover = it->second.hover;
+
+    const int bw = dis->rcItem.right - dis->rcItem.left;
+    const int bh = dis->rcItem.bottom - dis->rcItem.top;
+    if (bw <= 0 || bh <= 0) return;
+
+    HDC mem = CreateCompatibleDC(dis->hDC);
+    HBITMAP bmp = CreateCompatibleBitmap(dis->hDC, bw, bh);
+    HBITMAP oldBmp = (HBITMAP)SelectObject(mem, bmp);
+    RECT local = { 0, 0, bw, bh };
+
+    const bool isCheck =
+        (id == IDC_SHOWONSTART || id == IDC_FOLLOW || id == IDC_EDITMODE ||
+         id == IDC_RIGHTHIDE || id == IDC_OUTLINE_CHECK);
+
+    COLORREF clearCol = isCheck ? kColSurface : ButtonClearColor(dis->hwndItem, id);
+    HBRUSH clearBr = CreateSolidBrush(clearCol);
+    FillRect(mem, &local, clearBr);
+    DeleteObject(clearBr);
+
+    if (isCheck) {
+        const bool checked = GetOwnCheck(dis->hwndItem);
+
+        // Outline: pill switch — must not look like the color swatch
+        if (id == IDC_OUTLINE_CHECK) {
+            const int sw = min(bw - 2, 42);
+            const int sh = min(bh - 2, 22);
+            const int x = 1;
+            const int y = (bh - sh) / 2;
+            RECT trackRc = { x, y, x + sw, y + sh };
+            COLORREF trackCol = checked ? kColAccent
+                : (g_uiThemeDark ? kColSurface2 : RGB(210, 210, 216));
+            if (hover > 0.3f && !checked) trackCol = kColBorder;
+            FillRoundRectGdi(mem, trackRc, sh / 2, trackCol, trackCol);
+            const int knob = sh - 6;
+            const int kx = checked ? (x + sw - knob - 3) : (x + 3);
+            const int ky = y + 3;
+            HBRUSH kb = CreateSolidBrush(RGB(255, 255, 255));
+            HPEN kp = CreatePen(PS_SOLID, 1, RGB(255, 255, 255));
+            HGDIOBJ ob = SelectObject(mem, kb);
+            HGDIOBJ op = SelectObject(mem, kp);
+            Ellipse(mem, kx, ky, kx + knob, ky + knob);
+            SelectObject(mem, ob);
+            SelectObject(mem, op);
+            DeleteObject(kb);
+            DeleteObject(kp);
+            BitBlt(dis->hDC, dis->rcItem.left, dis->rcItem.top, bw, bh, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, oldBmp); DeleteObject(bmp); DeleteDC(mem);
+            return;
+        }
+
+        const int box = 18;
+        const int y = (bh - box) / 2;
+        const int x = 2;
+        RECT boxRc = { x, y, x + box, y + box };
+        COLORREF fill = checked ? kColAccent : (g_uiThemeDark ? kColSurface2 : RGB(255, 255, 255));
+        COLORREF bd = checked ? kColAccent : kColBorder;
+        if (hover > 0.3f) bd = kColAccent;
+        FillRoundRectGdi(mem, boxRc, 4, fill, bd);
+        if (checked) {
+            HPEN pen = CreatePen(PS_SOLID, 2, kColOnPrimary);
+            HGDIOBJ oldP = SelectObject(mem, pen);
+            MoveToEx(mem, x + 4, y + box / 2, NULL);
+            LineTo(mem, x + box / 2 - 1, y + box - 5);
+            LineTo(mem, x + box - 4, y + 5);
+            SelectObject(mem, oldP);
+            DeleteObject(pen);
+        }
+        wchar_t text[128] = {};
+        GetWindowTextW(dis->hwndItem, text, 128);
+        SetBkMode(mem, TRANSPARENT);
+        SetTextColor(mem, kColText);
+        HFONT oldF = (HFONT)SelectObject(mem, g_fontUi);
+        RECT tr = { x + box + 10, 0, bw, bh };
+        DrawTextW(mem, text, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(mem, oldF);
+        BitBlt(dis->hDC, dis->rcItem.left, dis->rcItem.top, bw, bh, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, oldBmp); DeleteObject(bmp); DeleteDC(mem);
+        return;
+    }
+
+    if (colorSwatch) {
+        static const COLORREF kPresets[6] = {
+            RGB(255, 255, 255), RGB(0, 255, 128), RGB(0, 200, 255),
+            RGB(255, 60, 60), RGB(255, 200, 0), RGB(180, 100, 255)
+        };
+        COLORREF c = g_set.color;
+        if (id == IDC_OUTLINE_COLOR) c = g_set.outlineColor;
+        else if (id >= IDC_PRESET_COLOR0 && id <= IDC_PRESET_COLOR5)
+            c = kPresets[id - IDC_PRESET_COLOR0];
+
+        const bool isPreset = (id >= IDC_PRESET_COLOR0 && id <= IDC_PRESET_COLOR5);
+        const bool selectedPreset = isPreset && (c == g_set.color);
+        const bool isMain = (id == IDC_COLOR_BUTTON);
+        const bool isOutlineSwatch = (id == IDC_OUTLINE_COLOR);
+
+        COLORREF bd = kColBorder;
+        if (selectedPreset || ((isMain || isOutlineSwatch) && hover > 0.3f)) bd = kColAccent;
+        else if (hover > 0.3f) bd = kColSurface2;
+        if (pressed) bd = kColAccent;
+
+        if (isPreset || isOutlineSwatch || isMain) {
+            // Window is already elliptical — fill full client with the color
+            HBRUSH fillBr = CreateSolidBrush(c);
+            HPEN pen = CreatePen(PS_SOLID, (selectedPreset || pressed || (isMain && hover > 0.3f)) ? 2 : 1,
+                (selectedPreset || pressed) ? kColAccent : bd);
+            HGDIOBJ ob = SelectObject(mem, fillBr);
+            HGDIOBJ op = SelectObject(mem, pen);
+            Ellipse(mem, 1, 1, bw - 1, bh - 1);
+            SelectObject(mem, ob);
+            SelectObject(mem, op);
+            DeleteObject(fillBr);
+            DeleteObject(pen);
+        }
+        else {
+            FillRoundRectGdi(mem, local, 8, c, bd);
+        }
+
+        BitBlt(dis->hDC, dis->rcItem.left, dis->rcItem.top, bw, bh, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, oldBmp); DeleteObject(bmp); DeleteDC(mem);
+        return;
+    }
+
+    COLORREF base = kColSurface;
+    COLORREF hot = kColSurface2;
+    COLORREF fg = kColText;
+    if (isNav) {
+        base = selected ? LerpColor(kColSidebar, kColAccent, 0.18f) : kColSidebar;
+        hot = selected ? LerpColor(kColSidebar, kColAccent, 0.28f) : P.navHover;
+        fg = selected ? P.sideText : P.sideMuted;
+    }
+    else if (primary) {
+        base = kColAccent;
+        hot = kColAccentHot;
+        fg = kColOnPrimary;
+    }
+    else if (danger) {
+        base = clearCol;
+        hot = g_uiThemeDark ? RGB(48, 32, 38) : RGB(255, 240, 238);
+        fg = kColDanger;
+    }
+    else {
+        base = kColSurface2;
+        hot = LerpColor(kColSurface2, kColBorder, 0.55f);
+        fg = kColText;
+    }
+
+    COLORREF bg = LerpColor(base, hot, hover);
+    if (pressed) bg = primary ? kColAccentDim : kColBorder;
+
+    // Soft corners — not stadium pills on wide Save/Cancel
+    const int rad = isNav ? 10 : 10;
+
+    if (isNav) {
+        RECT pill = { 8, 4, bw - 8, bh - 4 };
+        FillRoundRectGdi(mem, pill, rad, bg, bg);
+        if (selected) {
+            RECT bar = { 8, 10, 11, bh - 10 };
+            FillRoundRectGdi(mem, bar, 2, kColAccent, kColAccent);
+        }
+    }
+    else {
+        // Full client roundrect — fill-only (no bright stroke frames)
+        RECT rr = local;
+        if (primary) {
+            FillRoundRectGdi(mem, rr, rad, bg, bg);
+        }
+        else if (danger) {
+            COLORREF bd = LerpColor(kColDanger, P.ghostHot, 1.f - hover);
+            FillRoundRectGdi(mem, rr, rad, bg, bd);
+        }
+        else {
+            FillRoundRectGdi(mem, rr, rad, bg, bg);
+        }
+    }
+
+    wchar_t text[128] = {};
+    GetWindowTextW(dis->hwndItem, text, 128);
+    SetBkMode(mem, TRANSPARENT);
+    SetTextColor(mem, fg);
+    HFONT oldF = (HFONT)SelectObject(mem, (selected || primary) ? g_fontUiBold : g_fontUi);
+    if (isNav) {
+        RECT tr = local;
+        tr.left += 26;
+        DrawTextW(mem, text, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
+    else {
+        DrawTextW(mem, text, -1, &local, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    SelectObject(mem, oldF);
+
+    BitBlt(dis->hDC, dis->rcItem.left, dis->rcItem.top, bw, bh, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+}
+
+static void RestoreSettingsDialogSnapshot()
+{
+    g_set = g_settingsSnapshot;
+    g_toggle_mod = g_snapToggleMod;
+    g_toggle_vk = g_snapToggleVk;
+    g_cycle_mod = g_snapCycleMod;
+    g_cycle_vk = g_snapCycleVk;
+    if (g_uiThemeDark != g_snapThemeDark) {
+        ApplyUiTheme(g_snapThemeDark);
+        RefreshOpenUiChrome();
+    }
+    ApplyWindowStyles();
+    RegisterOverlayHotkeys();
+    RenderOverlay();
+}
+
+static void PersistSettingsIfAllowed()
+{
+    if (!g_settingsDialogOpen)
+        SaveSettingsToConfig();
+}
+
+static void RefreshSettingsPreview(HWND hTabDlg)
+{
+    if (!hTabDlg) return;
+    HWND hParent = GetParent(hTabDlg);
+    if (!hParent) return;
+    HWND hPreviewCtrl = GetDlgItem(hParent, IDC_PREVIEW);
+    if (hPreviewCtrl)
+        InvalidateRect(hPreviewCtrl, NULL, FALSE);
+}
+
+// Heavy overlay redraw throttled while dragging sliders (was the lag source)
+static void RequestLiveVisuals(HWND hTabDlg, bool force)
+{
+    RefreshSettingsPreview(hTabDlg);
+    DWORD now = GetTickCount();
+    if (force || now - g_lastLivePreviewMs >= 16) {
+        g_lastLivePreviewMs = now;
+        g_livePreviewPending = false;
+        if (g_hSettingsDlg) KillTimer(g_hSettingsDlg, kLivePreviewTimer);
+        RenderOverlay();
+    }
+    else {
+        g_livePreviewPending = true;
+        if (g_hSettingsDlg)
+            SetTimer(g_hSettingsDlg, kLivePreviewTimer, 16, NULL);
+    }
+}
+
+static void UpdateAppearanceControlEnable(HWND hDlg)
+{
+    if (!hDlg) return;
+    BOOL shapeMode = (g_set.mode == Mode::SHAPE) ? TRUE : FALSE;
+    EnableWindow(GetDlgItem(hDlg, IDC_THICK_SLIDER), shapeMode);
+    EnableWindow(GetDlgItem(hDlg, IDC_GAP_SLIDER), shapeMode);
+    HWND shell = GetParent(hDlg);
+    if (shell) UpdateColorRailVisibility(shell);
+    else if (g_hSettingsDlg) UpdateColorRailVisibility(g_hSettingsDlg);
+}
+
+// tray/menu IDs
+const int TRAY_ID_BASE = 6000;
+const int TRAY_SHOW_HIDE = 5001;
+const int TRAY_SETTINGS = 5002;
+const int TRAY_EXIT = 5003;
+
+// ---------- Helpers ----------
+static std::wstring ExeDir()
+{
+    wchar_t buf[MAX_PATH]; GetModuleFileNameW(NULL, buf, MAX_PATH); PathRemoveFileSpecW(buf); return std::wstring(buf);
+}
+static std::wstring ConfigPath()
+{
+    return ExeDir() + L"\\config.ini";
+}
+static std::wstring ProfilesPath()
+{
+    return ExeDir() + L"\\profiles.ini";
+}
+
+static unsigned ReadUIntFromIni(const wchar_t* section, const wchar_t* key, unsigned def)
+{
+    wchar_t buf[48];
+    GetPrivateProfileStringW(section, key, L"", buf, _countof(buf), ConfigPath().c_str());
+    if (!buf[0]) return def;
+    wchar_t* end = nullptr;
+    unsigned long v = wcstoul(buf, &end, 10);
+    if (end == buf) return def;
+    return (unsigned)v;
+}
+
+static void GetProfileNameFromCombo(HWND hDlg, wchar_t* name, int cch)
+{
+    if (!name || cch < 2) return;
+    name[0] = 0;
+    GetDlgItemTextW(hDlg, IDC_PROFILE_COMBO, name, cch);
+    if (name[0]) return;
+    HWND cb = GetDlgItem(hDlg, IDC_PROFILE_COMBO);
+    if (!cb) return;
+    int i = (int)SendMessageW(cb, CB_GETCURSEL, 0, 0);
+    if (i != CB_ERR)
+        SendMessageW(cb, CB_GETLBTEXT, i, (LPARAM)name);
+}
+
+static void TryEnableWin11Styling(HWND hwnd, bool useDark)
+{
+    if (!hwnd) return;
+
+    SetWindowTheme(hwnd, L"Explorer", NULL);
+    if (AllowDarkModeForWindow)
+        AllowDarkModeForWindow(hwnd, useDark ? TRUE : FALSE);
+
+    HDC hdc = GetDC(hwnd);
+    int fontSize = -MulDiv(11, GetDeviceCaps(hdc, LOGPIXELSY), 72);
+    ReleaseDC(hwnd, hdc);
+    static HFONT s_hSegoe = NULL;
+    if (!s_hSegoe) {
+        s_hSegoe = CreateFontW(
+            fontSize, 0, 0, 0, FW_NORMAL,
+            FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            VARIABLE_PITCH, L"Segoe UI");
+    }
+    if (s_hSegoe) SendMessageW(hwnd, WM_SETFONT, (WPARAM)s_hSegoe, TRUE);
+
+    HMODULE hDwm = LoadLibraryW(L"dwmapi.dll");
+    if (hDwm) {
+        typedef HRESULT(WINAPI* DwmSetWindowAttribute_t)(HWND, DWORD, LPCVOID, DWORD);
+        DwmSetWindowAttribute_t pDwmSetWindowAttribute = (DwmSetWindowAttribute_t)GetProcAddress(hDwm, "DwmSetWindowAttribute");
+        if (pDwmSetWindowAttribute) {
+            BOOL immersive = useDark ? TRUE : FALSE;
+            pDwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &immersive, sizeof(immersive));
+        }
+        FreeLibrary(hDwm);
+    }
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+static void ApplySettingsWindowChrome(HWND hwnd, bool useDark)
+{
+    if (!hwnd) return;
+    HMODULE hDwm = LoadLibraryW(L"dwmapi.dll");
+    if (!hDwm) return;
+    typedef HRESULT(WINAPI* DwmSetWindowAttribute_t)(HWND, DWORD, LPCVOID, DWORD);
+    DwmSetWindowAttribute_t pDwm = (DwmSetWindowAttribute_t)GetProcAddress(hDwm, "DwmSetWindowAttribute");
+    if (pDwm) {
+        BOOL immersive = useDark ? TRUE : FALSE;
+        pDwm(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &immersive, sizeof(immersive));
+        // Solid chrome only — Mica/acrylic bleeds through gaps as "weird fills"
+        DWORD backdrop = DWMSBT_NONE;
+        pDwm(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
+        DWORD cornerPref = DWMWCP_DONOTROUND;
+        pDwm(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &cornerPref, sizeof(cornerPref));
+    }
+    FreeLibrary(hDwm);
+}
+
+static std::wstring FormatHotkeyString(UINT mod, UINT vk)
+{
+    if (vk == 0) return L"(not set)";
+    std::wstring s;
+    if (mod & MOD_CONTROL) s += L"Ctrl+";
+    if (mod & MOD_ALT) s += L"Alt+";
+    if (mod & MOD_SHIFT) s += L"Shift+";
+    if (mod & MOD_WIN) s += L"Win+";
+    UINT sc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+    LONG lp = (LONG)(sc << 16);
+    wchar_t name[64] = {};
+    if (GetKeyNameTextW(lp, name, 64) > 0)
+        s += name;
+    else
+        s += L"?";
+    return s;
+}
+
+static void UpdateHotkeyLabels(HWND hProfilesDlg)
+{
+    if (!hProfilesDlg) return;
+    SetDlgItemTextW(hProfilesDlg, IDC_HOTKEY_TOGGLE_DISP, FormatHotkeyString(g_toggle_mod, g_toggle_vk).c_str());
+    SetDlgItemTextW(hProfilesDlg, IDC_HOTKEY_CYCLE_DISP, FormatHotkeyString(g_cycle_mod, g_cycle_vk).c_str());
+}
+
+static void DestroyBehaviorTooltip()
+{
+    if (g_hBehaviorTooltip) {
+        DestroyWindow(g_hBehaviorTooltip);
+        g_hBehaviorTooltip = NULL;
+    }
+}
+
+static void UnregisterOverlayHotkeys()
+{
+    if (g_hHotkeyHost) {
+        UnregisterHotKey(g_hHotkeyHost, HK_TOGGLE);
+        UnregisterHotKey(g_hHotkeyHost, HK_CYCLE);
+    }
+    if (g_hOverlay) {
+        UnregisterHotKey(g_hOverlay, HK_TOGGLE);
+        UnregisterHotKey(g_hOverlay, HK_CYCLE);
+    }
+}
+
+static bool TryRegisterHotkey(HWND hwnd, int id, UINT mod, UINT vk)
+{
+    if (!hwnd || vk == 0) return false;
+    const UINT kModMask = MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN;
+    UINT m = (mod & kModMask);
+    if (RegisterHotKey(hwnd, id, m | MOD_NOREPEAT, vk))
+        return true;
+    return RegisterHotKey(hwnd, id, m, vk) != FALSE;
+}
+
+static void RegisterOverlayHotkeys()
+{
+    UnregisterOverlayHotkeys();
+    // Prefer message-only host; fall back to overlay window if host missing.
+    HWND target = g_hHotkeyHost ? g_hHotkeyHost : g_hOverlay;
+    if (!target) return;
+    if (g_toggle_vk != 0) {
+        if (!TryRegisterHotkey(target, HK_TOGGLE, g_toggle_mod, g_toggle_vk) && g_hOverlay && target != g_hOverlay)
+            TryRegisterHotkey(g_hOverlay, HK_TOGGLE, g_toggle_mod, g_toggle_vk);
+    }
+    if (g_cycle_vk != 0) {
+        if (!TryRegisterHotkey(target, HK_CYCLE, g_cycle_mod, g_cycle_vk) && g_hOverlay && target != g_hOverlay)
+            TryRegisterHotkey(g_hOverlay, HK_CYCLE, g_cycle_mod, g_cycle_vk);
+    }
+}
+
+static LRESULT CALLBACK HotkeyHostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    (void)lParam;
+    if (msg == WM_HOTKEY) {
+        if (wParam == HK_TOGGLE) {
+            g_visible = !g_visible;
+            if (g_hOverlay)
+                ShowWindow(g_hOverlay, g_visible ? SW_SHOW : SW_HIDE);
+            if (g_visible && g_hOverlay)
+                RenderOverlay();
+        }
+        else if (wParam == HK_CYCLE) {
+            CycleCrosshairStyle();
+        }
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+static void CreateHotkeyHost(HINSTANCE hi)
+{
+    if (g_hHotkeyHost) return;
+    WNDCLASSEXW wc = { sizeof(wc) };
+    wc.lpfnWndProc = HotkeyHostWndProc;
+    wc.hInstance = hi;
+    wc.lpszClassName = L"CrosshairOverlayHotkeyHost";
+    if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+        return;
+    g_hHotkeyHost = CreateWindowExW(0, L"CrosshairOverlayHotkeyHost", L"", 0,
+        0, 0, 0, 0, HWND_MESSAGE, NULL, hi, NULL);
+}
+
+static void CycleCrosshairStyle()
+{
+    if (g_set.mode == Mode::PNG) {
+        int n = (int)g_images.size();
+        if (n <= 0) return;
+        g_set.pngIndex = (g_set.pngIndex + 1) % n;
+    }
+    else {
+        int ns = (int)g_set.shape + 1;
+        if (ns > (int)ShapeType::TSHAPE) ns = 0;
+        g_set.shape = (ShapeType)ns;
+    }
+    PersistSettingsIfAllowed();
+    RenderOverlay();
+}
+
+static LRESULT CALLBACK HotkeyCapKbProc(int nCode, WPARAM wParam, LPARAM lParam)
+{
+    if (nCode == HC_ACTION && g_hotkeyCapDlg &&
+        (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN))
+    {
+        const KBDLLHOOKSTRUCT* ks = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
+        UINT vk = ks->vkCode;
+        if (vk == VK_ESCAPE) {
+            PostMessageW(g_hotkeyCapDlg, WM_COMMAND, MAKEWPARAM(IDCANCEL, 0), 0);
+            return 1;
+        }
+        if (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT ||
+            vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
+            vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU ||
+            vk == VK_LWIN || vk == VK_RWIN)
+        {
+            return CallNextHookEx(g_hotkeyCapHook, nCode, wParam, lParam);
+        }
+        UINT mod = 0;
+        if (GetAsyncKeyState(VK_CONTROL) & 0x8000) mod |= MOD_CONTROL;
+        if (GetAsyncKeyState(VK_SHIFT) & 0x8000) mod |= MOD_SHIFT;
+        if (GetAsyncKeyState(VK_MENU) & 0x8000) mod |= MOD_ALT;
+        if ((GetAsyncKeyState(VK_LWIN) & 0x8000) || (GetAsyncKeyState(VK_RWIN) & 0x8000)) mod |= MOD_WIN;
+        if (mod == 0) {
+            PostMessageW(g_hotkeyCapDlg, WM_USER + 50, 0, 0);
+            return 1;
+        }
+        g_capture_mod = mod;
+        g_capture_vk = vk;
+        PostMessageW(g_hotkeyCapDlg, WM_COMMAND, MAKEWPARAM(IDOK, 0), 0);
+        return 1;
+    }
+    return CallNextHookEx(g_hotkeyCapHook, nCode, wParam, lParam);
+}
+
+static void UninstallHotkeyCapHook()
+{
+    if (g_hotkeyCapHook) {
+        UnhookWindowsHookEx(g_hotkeyCapHook);
+        g_hotkeyCapHook = NULL;
+    }
+    g_hotkeyCapDlg = NULL;
+}
+
+static INT_PTR CALLBACK HotkeyCapDlgProc(HWND dlg, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    (void)lParam;
+    switch (msg) {
+    case WM_INITDIALOG:
+        EnsureUiBrushes();
+        TryEnableWin11Styling(dlg, g_uiThemeDark);
+        ApplySettingsWindowChrome(dlg, g_uiThemeDark);
+        ThemeControlTree(dlg);
+        SetForegroundWindow(dlg);
+        // IMPORTANT: set dialog hwnd AFTER uninstall (uninstall clears g_hotkeyCapDlg)
+        UninstallHotkeyCapHook();
+        g_hotkeyCapDlg = dlg;
+        g_hotkeyCapHook = SetWindowsHookExW(WH_KEYBOARD_LL, HotkeyCapKbProc, GetModuleHandleW(NULL), 0);
+        if (!g_hotkeyCapHook) {
+            MessageBoxW(dlg, L"Could not start hotkey capture.", L"Hotkey", MB_OK | MB_ICONERROR);
+            EndDialog(dlg, IDCANCEL);
+            return TRUE;
+        }
+        return TRUE;
+    case WM_CTLCOLORDLG:
+    case WM_CTLCOLORSTATIC:
+    {
+        EnsureUiBrushes();
+        HDC hdc = (HDC)wParam;
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, kColText);
+        SetBkColor(hdc, kColBg);
+        return (INT_PTR)g_brPanelDark;
+    }
+    case WM_DRAWITEM:
+        DrawOwnerButton((DRAWITEMSTRUCT*)lParam);
+        return TRUE;
+    case WM_COMMAND:
+        if (LOWORD(wParam) == IDCANCEL) {
+            UninstallHotkeyCapHook();
+            EndDialog(dlg, IDCANCEL);
+            return TRUE;
+        }
+        if (LOWORD(wParam) == IDOK) {
+            UninstallHotkeyCapHook();
+            EndDialog(dlg, IDOK);
+            return TRUE;
+        }
+        break;
+    case WM_USER + 50:
+        MessageBoxW(dlg,
+            L"Use at least one modifier (Ctrl, Alt, Shift, or Win).",
+            L"Hotkey", MB_OK | MB_ICONINFORMATION);
+        return TRUE;
+    case WM_CLOSE:
+        UninstallHotkeyCapHook();
+        EndDialog(dlg, IDCANCEL);
+        return TRUE;
+    case WM_DESTROY:
+        UninstallHotkeyCapHook();
+        return TRUE;
+    default:
+        break;
+    }
+    return FALSE;
+}
+
+static void EnsureDefaultSettings()
+{
+    g_set.offsetX = 0;
+    g_set.offsetY = 0;
+    g_set.mode = Mode::SHAPE;
+    g_set.pngIndex = 0;
+    g_set.shape = ShapeType::DOT;
+    g_set.color = RGB(255, 255, 255);
+    g_set.size = 32;
+    g_set.thickness = 2;
+    g_set.gap = 0;
+    g_set.opacity = 255;
+    g_set.showOnStart = true;
+    g_set.followMonitor = true;
+    g_set.editMode = false;
+    g_set.rightHide = true;
+
+    g_set.outlineEnabled = true;
+    g_set.outlineColor = RGB(0, 0, 0);
+    g_set.outlineThickness = 2;
+
+    g_set.rmbHideDelay = 0;
+
+
+    g_toggle_mod = MOD_CONTROL | MOD_SHIFT;
+    g_toggle_vk = 'H';
+    g_cycle_mod = MOD_CONTROL | MOD_SHIFT;
+    g_cycle_vk = 'C';
+}
+
+
+static void WriteStringToIni(const wchar_t* section, const wchar_t* key, const std::wstring& value)
+{
+    WritePrivateProfileStringW(section, key, value.c_str(), ConfigPath().c_str());
+}
+static std::wstring ReadStringFromIni(const wchar_t* section, const wchar_t* key, const wchar_t* def)
+{
+    wchar_t buf[256]; GetPrivateProfileStringW(section, key, def, buf, (DWORD)_countof(buf), ConfigPath().c_str()); return std::wstring(buf);
+}
+static int ReadIntFromIni(const wchar_t* section, const wchar_t* key, int def)
+{
+    return GetPrivateProfileIntW(section, key, def, ConfigPath().c_str());
+}
+
+// save/load settings to config (Main section "General")
+static void SaveSettingsToConfig()
+{
+    std::wstring mode = (g_set.mode == Mode::PNG) ? L"png" : L"shape";
+    WriteStringToIni(L"General", L"mode", (g_set.mode == Mode::PNG) ? L"png" : L"shape");
+    WriteStringToIni(L"General", L"pngIndex", std::to_wstring(g_set.pngIndex));
+    WriteStringToIni(L"General", L"shape", std::to_wstring((int)g_set.shape));
+    WriteStringToIni(L"General", L"color", std::to_wstring(g_set.color));
+    WriteStringToIni(L"General", L"size", std::to_wstring(g_set.size));
+    WriteStringToIni(L"General", L"thickness", std::to_wstring(g_set.thickness));
+    WriteStringToIni(L"General", L"gap", std::to_wstring(g_set.gap));
+    WriteStringToIni(L"General", L"opacity", std::to_wstring(g_set.opacity));
+    WriteStringToIni(L"General", L"showOnStart", g_set.showOnStart ? L"1" : L"0");
+    WriteStringToIni(L"General", L"followMonitor", g_set.followMonitor ? L"1" : L"0");
+    WriteStringToIni(L"General", L"editMode", g_set.editMode ? L"1" : L"0");
+    WriteStringToIni(L"General", L"rightHide", g_set.rightHide ? L"1" : L"0");
+    WriteStringToIni(L"General", L"offsetX", std::to_wstring(g_set.offsetX));
+    WriteStringToIni(L"General", L"offsetY", std::to_wstring(g_set.offsetY));
+
+    WriteStringToIni(L"General", L"outlineEnabled", g_set.outlineEnabled ? L"1" : L"0");
+    WriteStringToIni(L"General", L"outlineColor", std::to_wstring(g_set.outlineColor));
+    WriteStringToIni(L"General", L"outlineThickness", std::to_wstring(g_set.outlineThickness));
+
+    WriteStringToIni(L"General", L"rmbHideDelay", std::to_wstring(g_set.rmbHideDelay));
+
+
+    // hotkeys
+    unsigned pt = ((unsigned)g_toggle_mod << 16) | (g_toggle_vk & 0xFFFFu);
+    unsigned pc = ((unsigned)g_cycle_mod << 16) | (g_cycle_vk & 0xFFFFu);
+    WriteStringToIni(L"Hotkeys", L"toggle", std::to_wstring(pt));
+    WriteStringToIni(L"Hotkeys", L"cycle", std::to_wstring(pc));
+
+    WriteStringToIni(L"UI", L"darkTheme", g_uiThemeDark ? L"1" : L"0");
+
+}
+
+static void LoadSettingsFromConfig()
+{
+    EnsureDefaultSettings();
+    CreateDirectoryW(ExeDir().c_str(), NULL);
+
+    std::wstring mode = ReadStringFromIni(L"General", L"mode", L"shape");
+    g_set.mode = (mode == L"png") ? Mode::PNG : Mode::SHAPE;
+    g_set.pngIndex = ReadIntFromIni(L"General", L"pngIndex", g_set.pngIndex);
+    g_set.shape = (ShapeType)ReadIntFromIni(L"General", L"shape", (int)g_set.shape);
+    g_set.color = (COLORREF)ReadIntFromIni(L"General", L"color", (int)g_set.color);
+    g_set.size = ReadIntFromIni(L"General", L"size", g_set.size);
+    g_set.thickness = ReadIntFromIni(L"General", L"thickness", g_set.thickness);
+    g_set.gap = ReadIntFromIni(L"General", L"gap", g_set.gap);
+    g_set.opacity = ReadIntFromIni(L"General", L"opacity", g_set.opacity);
+    g_set.showOnStart = ReadIntFromIni(L"General", L"showOnStart", g_set.showOnStart) != 0;
+    g_set.followMonitor = ReadIntFromIni(L"General", L"followMonitor", g_set.followMonitor) != 0;
+    g_set.editMode = ReadIntFromIni(L"General", L"editMode", g_set.editMode) != 0;
+    g_set.rightHide = ReadIntFromIni(L"General", L"rightHide", g_set.rightHide) != 0;
+    g_set.offsetX = ReadIntFromIni(L"General", L"offsetX", g_set.offsetX);
+    g_set.offsetY = ReadIntFromIni(L"General", L"offsetY", g_set.offsetY);
+
+    g_set.outlineEnabled = ReadIntFromIni(L"General", L"outlineEnabled", g_set.outlineEnabled ? 1 : 0) != 0;
+    g_set.outlineColor = (COLORREF)ReadIntFromIni(L"General", L"outlineColor", g_set.outlineColor);
+    g_set.outlineThickness = ReadIntFromIni(L"General", L"outlineThickness", g_set.outlineThickness);
+
+    g_set.rmbHideDelay = ReadIntFromIni(L"General", L"rmbHideDelay", 0);
+
+
+    unsigned t = ReadUIntFromIni(L"Hotkeys", L"toggle", 0);
+    g_toggle_mod = (UINT)((t >> 16) & 0xFFFF);
+    g_toggle_vk = (UINT)(t & 0xFFFF);
+    t = ReadUIntFromIni(L"Hotkeys", L"cycle", 0);
+    g_cycle_mod = (UINT)((t >> 16) & 0xFFFF);
+    g_cycle_vk = (UINT)(t & 0xFFFF);
+
+    // First-run / empty hotkeys -> useful defaults
+    if (g_toggle_vk == 0 && g_cycle_vk == 0) {
+        g_toggle_mod = MOD_CONTROL | MOD_SHIFT;
+        g_toggle_vk = 'H';
+        g_cycle_mod = MOD_CONTROL | MOD_SHIFT;
+        g_cycle_vk = 'C';
+        unsigned pt = ((unsigned)g_toggle_mod << 16) | (g_toggle_vk & 0xFFFFu);
+        unsigned pc = ((unsigned)g_cycle_mod << 16) | (g_cycle_vk & 0xFFFFu);
+        WriteStringToIni(L"Hotkeys", L"toggle", std::to_wstring(pt));
+        WriteStringToIni(L"Hotkeys", L"cycle", std::to_wstring(pc));
+    }
+
+    g_uiThemeDark = ReadIntFromIni(L"UI", L"darkTheme", 1) != 0;
+    ApplyUiTheme(g_uiThemeDark);
+}
+
+// profiles.ini helpers
+static void WriteStringToProfiles(const wchar_t* section, const wchar_t* key, const std::wstring& value)
+{
+    WritePrivateProfileStringW(section, key, value.c_str(), ProfilesPath().c_str());
+}
+static std::wstring ReadStringFromProfiles(const wchar_t* section, const wchar_t* key, const wchar_t* def)
+{
+    wchar_t buf[512];
+    GetPrivateProfileStringW(section, key, def, buf, _countof(buf), ProfilesPath().c_str());
+    return std::wstring(buf);
+}
+static int ReadIntFromProfiles(const wchar_t* section, const wchar_t* key, int def)
+{
+    return GetPrivateProfileIntW(section, key, def, ProfilesPath().c_str());
+}
+
+// ---- Save profile ----
+static void SaveProfile(const std::wstring& name, const Settings& s)
+{
+    if (name.empty()) return;
+    std::wstring section = L"profile_" + name;
+
+    WriteStringToProfiles(section.c_str(), L"mode", (s.mode == Mode::PNG) ? L"png" : L"shape");
+
+    WriteStringToProfiles(section.c_str(), L"pngIndex", std::to_wstring(s.pngIndex));
+    WriteStringToProfiles(section.c_str(), L"shape", std::to_wstring((int)s.shape));
+    WriteStringToProfiles(section.c_str(), L"color", std::to_wstring((int)s.color));
+    WriteStringToProfiles(section.c_str(), L"size", std::to_wstring(s.size));
+    WriteStringToProfiles(section.c_str(), L"thickness", std::to_wstring(s.thickness));
+    WriteStringToProfiles(section.c_str(), L"gap", std::to_wstring(s.gap));
+    WriteStringToProfiles(section.c_str(), L"opacity", std::to_wstring(s.opacity));
+    WriteStringToProfiles(section.c_str(), L"offsetX", std::to_wstring(s.offsetX));
+    WriteStringToProfiles(section.c_str(), L"offsetY", std::to_wstring(s.offsetY));
+    WriteStringToProfiles(section.c_str(), L"outlineEnabled", s.outlineEnabled ? L"1" : L"0");
+    WriteStringToProfiles(section.c_str(), L"outlineColor", std::to_wstring((int)s.outlineColor));
+    WriteStringToProfiles(section.c_str(), L"outlineThickness", std::to_wstring(s.outlineThickness));
+
+    WritePrivateProfileStringW(nullptr, nullptr, nullptr, ProfilesPath().c_str());
+}
+
+// ---- Load profile ----
+static Settings LoadProfile(const std::wstring& name)
+{
+    Settings s = g_set;
+    if (name.empty()) return s;
+
+    std::wstring section = L"profile_" + name;
+
+    // mode stored as string "png" / "shape"
+    std::wstring mode = ReadStringFromProfiles(section.c_str(), L"mode", L"shape");
+    s.mode = (mode == L"png") ? Mode::PNG : Mode::SHAPE;
+
+    s.pngIndex = ReadIntFromProfiles(section.c_str(), L"pngIndex", s.pngIndex);
+    s.shape = (ShapeType)ReadIntFromProfiles(section.c_str(), L"shape", (int)s.shape);
+    s.color = (COLORREF)ReadIntFromProfiles(section.c_str(), L"color", (int)s.color);
+    s.size = ReadIntFromProfiles(section.c_str(), L"size", s.size);
+    s.thickness = ReadIntFromProfiles(section.c_str(), L"thickness", s.thickness);
+    s.gap = ReadIntFromProfiles(section.c_str(), L"gap", s.gap);
+    s.opacity = ReadIntFromProfiles(section.c_str(), L"opacity", s.opacity);
+    s.offsetX = ReadIntFromProfiles(section.c_str(), L"offsetX", s.offsetX);
+    s.offsetY = ReadIntFromProfiles(section.c_str(), L"offsetY", s.offsetY);
+    s.outlineEnabled = ReadIntFromProfiles(section.c_str(), L"outlineEnabled", s.outlineEnabled ? 1 : 0) != 0;
+    s.outlineColor = (COLORREF)ReadIntFromProfiles(section.c_str(), L"outlineColor", s.outlineColor);
+    s.outlineThickness = ReadIntFromProfiles(section.c_str(), L"outlineThickness", s.outlineThickness);
+
+    return s;
+}
+
+// ---- Load list of profiles into combobox ----
+static void LoadProfileList(HWND hCombo)
+{
+    if (!hCombo) return;
+
+    SendMessageW(hCombo, CB_RESETCONTENT, 0, 0);
+
+   
+    HANDLE hf = CreateFileW(ProfilesPath().c_str(),
+        GENERIC_READ | GENERIC_WRITE, 0, NULL,
+        OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
+
+    const int BUFCH = 8192;
+    std::vector<wchar_t> buf(BUFCH);
+    DWORD read = GetPrivateProfileSectionNamesW(buf.data(), BUFCH, ProfilesPath().c_str());
+
+    bool anyProfiles = false;
+    wchar_t* p = buf.data();
+    while (*p) {
+        if (wcsncmp(p, L"profile_", 8) == 0) {
+            std::wstring prof = p + 8;
+            SendMessageW(hCombo, CB_ADDSTRING, 0, (LPARAM)prof.c_str());
+            anyProfiles = true;
+        }
+        p += wcslen(p) + 1;
+    }
+
+   
+    if (!anyProfiles) {
+       
+        WritePrivateProfileStringW(L"profile_default", L"mode", L"shape", ProfilesPath().c_str());
+        WritePrivateProfileStringW(L"profile_default", L"shape", L"0", ProfilesPath().c_str());
+        WritePrivateProfileStringW(L"profile_default", L"size", L"32", ProfilesPath().c_str());
+        WritePrivateProfileStringW(L"profile_default", L"thickness", L"2", ProfilesPath().c_str());
+        WritePrivateProfileStringW(L"profile_default", L"gap", L"4", ProfilesPath().c_str());
+        WritePrivateProfileStringW(L"profile_default", L"opacity", L"255", ProfilesPath().c_str());
+        WritePrivateProfileStringW(L"profile_default", L"color", L"16777215", ProfilesPath().c_str()); 
+        WritePrivateProfileStringW(L"profile_default", L"outlineEnabled", L"0", ProfilesPath().c_str());
+
+        SendMessageW(hCombo, CB_ADDSTRING, 0, (LPARAM)L"default");
+    }
+
+   
+    SendMessageW(hCombo, CB_SETCURSEL, 0, 0);
+}
+
+
+
+// ---------- Resource loading ----------
+static Bitmap* LoadPNGFromResourceID(int resId)
+{
+    HRSRC hRes = FindResourceW(g_hInst, MAKEINTRESOURCEW(resId), (LPCWSTR)RT_RCDATA);
+    if (!hRes) return NULL;
+    HGLOBAL hResData = LoadResource(g_hInst, hRes);
+    if (!hResData) return NULL;
+    void* p = LockResource(hResData);
+    DWORD sz = SizeofResource(g_hInst, hRes);
+    if (sz == 0 || !p) return NULL;
+    HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, sz);
+    void* dst = GlobalLock(hg);
+    memcpy(dst, p, sz);
+    GlobalUnlock(hg);
+    IStream* s = NULL;
+    if (CreateStreamOnHGlobal(hg, TRUE, &s) != S_OK) { GlobalFree(hg); return NULL; }
+    Bitmap* bmp = Bitmap::FromStream(s);
+    s->Release();
+    return bmp;
+}
+
+static void LoadAllImages()
+{
+    for (Bitmap* b : g_images) if (b) delete b;
+    g_images.clear();
+    g_images.push_back(LoadPNGFromResourceID(IDR_PNG_DOT));
+    g_images.push_back(LoadPNGFromResourceID(IDR_PNG_CROSS));
+    g_images.push_back(LoadPNGFromResourceID(IDR_PNG_CIRCLE));
+    g_images.push_back(LoadPNGFromResourceID(IDR_PNG_RING));
+    g_images.push_back(LoadPNGFromResourceID(IDR_PNG_SMALLCROSS));
+}
+
+// Utility to convert COLORREF -> Gdiplus::Color with alpha
+static Color GdiplusColorFrom(COLORREF cr, int alpha)
+{
+    return Color((BYTE)alpha, GetRValue(cr), GetGValue(cr), GetBValue(cr));
+}
+
+// Draw shape with optional outline
+template<typename Fn>
+static void DrawWithOutline(Graphics& g, Fn drawShape,
+    Color mainColor, int mainThickness,
+    bool outlineEnabled, Color outlineColor, int outlineThickness)
+{
+    if (outlineEnabled && outlineThickness > 0) {
+        // Outline layer (wider stroke)
+        int outlinePenWidth = max(1, mainThickness + outlineThickness * 2);
+        drawShape(g, outlineColor, outlinePenWidth);
+    }
+
+    // Main stroke on top
+    drawShape(g, mainColor, max(1, mainThickness));
+}
+
+
+// Draw shape by type
+static void DrawShapeGeneric(Graphics& g, ShapeType shape, int cx, int cy, const Settings& s)
+{
+    auto mainColor = GdiplusColorFrom(s.color, s.opacity);
+    auto outlineColor = GdiplusColorFrom(s.outlineColor, s.opacity);
+
+    switch (shape)
+    {
+    case ShapeType::DOT:
+    {
+        auto dotDrawer = [&](Graphics& g, Color c, int thick) {
+            // Filled dot
+            SolidBrush br(c);
+            g.FillEllipse(&br, cx - s.size, cy - s.size, s.size * 2, s.size * 2);
+            };
+
+        if (s.outlineEnabled && s.outlineThickness > 0) {
+            Pen op(outlineColor, (REAL)s.outlineThickness);
+            op.SetAlignment(PenAlignmentCenter);
+            g.DrawEllipse(&op, cx - s.size, cy - s.size, s.size * 2, s.size * 2);
+        }
+
+        dotDrawer(g, mainColor, s.thickness);
+    }
+    break;
+
+    case ShapeType::CROSS:
+    {
+        auto crossDrawer = [&](Graphics& g, Color c, int thick) {
+            Pen pen(c, (REAL)thick);
+            pen.SetLineCap(LineCapSquare, LineCapSquare, DashCapFlat);
+            int half = s.size / 2, gap = s.gap / 2;
+            g.DrawLine(&pen, cx - half, cy, cx - gap, cy);
+            g.DrawLine(&pen, cx + gap, cy, cx + half, cy);
+            g.DrawLine(&pen, cx, cy - half, cx, cy - gap);
+            g.DrawLine(&pen, cx, cy + gap, cx, cy + half);
+            };
+        DrawWithOutline(g, crossDrawer, mainColor, s.thickness,
+            s.outlineEnabled, outlineColor, s.outlineThickness);
+    }
+    break;
+
+    case ShapeType::CIRCLE:
+    {
+        auto circleDrawer = [&](Graphics& g, Color c, int thick) {
+            Pen pen(c, (REAL)thick);
+            g.DrawEllipse(&pen, cx - s.size, cy - s.size, s.size * 2, s.size * 2);
+            };
+        DrawWithOutline(g, circleDrawer, mainColor, s.thickness,
+            s.outlineEnabled, outlineColor, s.outlineThickness);
+    }
+    break;
+
+    case ShapeType::RING:
+    {
+        auto ringDrawer = [&](Graphics& g, Color c, int thick) {
+            Pen pen(c, (REAL)thick);
+            pen.SetAlignment(PenAlignmentCenter);
+
+            int arcSweep = 60;
+            int radius = s.size;
+
+            // Four arc segments
+            int startAngles[4] = {
+                45 - arcSweep / 2,
+                135 - arcSweep / 2,
+                225 - arcSweep / 2,
+                315 - arcSweep / 2
+            };
+
+            for (int i = 0; i < 4; i++) {
+                g.DrawArc(&pen,
+                    (Gdiplus::REAL)(cx - radius), (Gdiplus::REAL)(cy - radius),
+                    (Gdiplus::REAL)(radius * 2), (Gdiplus::REAL)(radius * 2),
+                    (Gdiplus::REAL)startAngles[i], (Gdiplus::REAL)arcSweep);
+            }
+            };
+        DrawWithOutline(g, ringDrawer, mainColor, s.thickness,
+            s.outlineEnabled, outlineColor, s.outlineThickness);
+    }
+    break;
+
+    case ShapeType::SMALL_CROSS:
+    {
+        auto smallCrossDrawer = [&](Graphics& g, Color c, int thick) {
+            Pen pen(c, (REAL)thick);
+            pen.SetLineCap(LineCapSquare, LineCapSquare, DashCapFlat);
+            int half = s.size / 4, gap = s.gap / 2;
+            g.DrawLine(&pen, cx - half, cy, cx - gap, cy);
+            g.DrawLine(&pen, cx + gap, cy, cx + half, cy);
+            g.DrawLine(&pen, cx, cy - half, cx, cy - gap);
+            g.DrawLine(&pen, cx, cy + gap, cx, cy + half);
+            };
+        DrawWithOutline(g, smallCrossDrawer, mainColor, s.thickness,
+            s.outlineEnabled, outlineColor, s.outlineThickness);
+    }
+    break;
+
+    case ShapeType::TSHAPE:
+    {
+        auto tDrawer = [&](Graphics& g, Color c, int thick) {
+            Pen pen(c, (REAL)thick);
+            int half = s.size / 2;
+            g.DrawLine(&pen, cx - half, cy - half, cx + half, cy - half);
+            g.DrawLine(&pen, cx, cy - half, cx, cy + half);
+            };
+        DrawWithOutline(g, tDrawer, mainColor, s.thickness,
+            s.outlineEnabled, outlineColor, s.outlineThickness);
+    }
+    break;
+    }
+}
+
+// ---------- Render overlay ----------
+static void RenderOverlay()
+{
+    if (!g_hOverlay) return;
+    RECT rc; GetWindowRect(g_hOverlay, &rc);
+    int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) return;
+
+    BITMAPINFO bmi; ZeroMemory(&bmi, sizeof(bmi));
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h; // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* pv = NULL;
+    HDC hdcScreen = GetDC(NULL);
+    HDC hdcMem = CreateCompatibleDC(hdcScreen);
+    HBITMAP hb = CreateDIBSection(hdcScreen, &bmi, DIB_RGB_COLORS, &pv, NULL, 0);
+    HBITMAP old = (HBITMAP)SelectObject(hdcMem, hb);
+    if (pv) memset(pv, 0, w * h * 4);
+
+    {
+        Bitmap bmp(w, h, w * 4, PixelFormat32bppARGB, (BYTE*)pv);
+        Graphics g(&bmp);  
+        g.SetCompositingQuality(CompositingQualityHighQuality);
+        g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+
+        if (g_set.thickness <= 1) {
+            g.SetSmoothingMode(SmoothingModeNone);
+            g.SetPixelOffsetMode(PixelOffsetModeNone);
+        }
+        else {
+            g.SetSmoothingMode(SmoothingModeHighQuality);
+            g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
+        }
+
+        int cx = w / 2 + g_set.offsetX;
+        int cy = h / 2 + g_set.offsetY;
+
+        if (g_set.mode == Mode::PNG) {
+            int idx = g_set.pngIndex;
+            Bitmap* src = (idx >= 0 && idx < (int)g_images.size()) ? g_images[idx] : NULL;
+            if (src && src->GetLastStatus() == Ok) {
+                int sw = src->GetWidth(), sh = src->GetHeight();
+                float scale = (float)g_set.size / (float)max(1, max(sw, sh));
+                int dw = (int)(sw * scale), dh = (int)(sh * scale);
+                Rect dst(cx - dw / 2, cy - dh / 2, dw, dh);
+                g.DrawImage(src, dst);
+            }
+        }
+        else {
+            DrawShapeGeneric(g, g_set.shape, cx, cy, g_set);
+        }
+    }
+
+    SIZE sz = { w, h };
+    POINT pSrc = { 0, 0 };
+    BYTE alpha = (BYTE)max(0, min(255, g_set.opacity));
+    BLENDFUNCTION bf = { AC_SRC_OVER, 0, alpha, AC_SRC_ALPHA };
+    UpdateLayeredWindow(g_hOverlay, hdcScreen, NULL, &sz, hdcMem, &pSrc, 0, &bf, ULW_ALPHA);
+
+    SelectObject(hdcMem, old);
+    DeleteObject(hb);
+    DeleteDC(hdcMem);
+    ReleaseDC(NULL, hdcScreen);
+}
+
+// ---------- Modern hue-ring color picker (Photoshop / Figma style) ----------
+static const float kPiF = 3.14159265f;
+
+struct ColorPickerState {
+    float h = 0.f, s = 1.f, v = 1.f;
+    COLORREF original = RGB(255, 255, 255);
+    COLORREF current = RGB(255, 255, 255);
+    bool dragRing = false;
+    bool dragSq = false;
+    bool syncingHex = false;
+    HWND dlg = nullptr;
+    HWND wheel = nullptr;
+};
+static ColorPickerState g_cp;
+
+static void RGBtoHSV(COLORREF c, float& h, float& s, float& v)
+{
+    float r = GetRValue(c) / 255.f, g = GetGValue(c) / 255.f, b = GetBValue(c) / 255.f;
+    float mx = max(r, max(g, b)), mn = min(r, min(g, b));
+    float d = mx - mn;
+    v = mx;
+    s = (mx < 1e-6f) ? 0.f : (d / mx);
+    if (d < 1e-6f) h = 0.f;
+    else if (mx == r) h = 60.f * fmodf(((g - b) / d) + 6.f, 6.f);
+    else if (mx == g) h = 60.f * (((b - r) / d) + 2.f);
+    else h = 60.f * (((r - g) / d) + 4.f);
+}
+
+static COLORREF HSVtoRGB(float h, float s, float v)
+{
+    while (h < 0.f) h += 360.f;
+    while (h >= 360.f) h -= 360.f;
+    float c = v * s;
+    float x = c * (1.f - fabsf(fmodf(h / 60.f, 2.f) - 1.f));
+    float m = v - c;
+    float r = 0, g = 0, b = 0;
+    if (h < 60.f) { r = c; g = x; }
+    else if (h < 120.f) { r = x; g = c; }
+    else if (h < 180.f) { g = c; b = x; }
+    else if (h < 240.f) { g = x; b = c; }
+    else if (h < 300.f) { r = x; b = c; }
+    else { r = c; b = x; }
+    auto toB = [&](float f) -> BYTE {
+        int n = (int)((f + m) * 255.f + 0.5f);
+        if (n < 0) n = 0; if (n > 255) n = 255;
+        return (BYTE)n;
+    };
+    return RGB(toB(r), toB(g), toB(b));
+}
+
+static void ColorPickerSyncFromHSV()
+{
+    g_cp.current = HSVtoRGB(g_cp.h, g_cp.s, g_cp.v);
+}
+
+static void ColorPickerUpdateHex(HWND dlg)
+{
+    if (!dlg) return;
+    g_cp.syncingHex = true;
+    wchar_t buf[16];
+    StringCchPrintfW(buf, 16, L"#%02X%02X%02X",
+        GetRValue(g_cp.current), GetGValue(g_cp.current), GetBValue(g_cp.current));
+    SetDlgItemTextW(dlg, IDC_COLOR_HEX, buf);
+    g_cp.syncingHex = false;
+}
+
+static void ColorPickerInvalidate(HWND dlg)
+{
+    if (!dlg) return;
+    HWND w = GetDlgItem(dlg, IDC_COLOR_WHEEL);
+    if (w) InvalidateRect(w, NULL, FALSE);
+    HWND n = GetDlgItem(dlg, IDC_COLOR_NEW);
+    if (n) InvalidateRect(n, NULL, FALSE);
+}
+
+static void PaintColorSwatchStatic(HWND hwnd, COLORREF c)
+{
+    PAINTSTRUCT ps;
+    HDC hdc = BeginPaint(hwnd, &ps);
+    RECT rc; GetClientRect(hwnd, &rc);
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, max(1, rc.right), max(1, rc.bottom));
+    HBITMAP old = (HBITMAP)SelectObject(mem, bmp);
+    HBRUSH bg = CreateSolidBrush(kColSurface);
+    FillRect(mem, &rc, bg); DeleteObject(bg);
+    FillRoundRectGdi(mem, rc, 8, c, kColBorder);
+    BitBlt(hdc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
+    EndPaint(hwnd, &ps);
+}
+
+static void PaintColorWheel(HWND hwnd)
+{
+    PAINTSTRUCT ps;
+    HDC hdc = BeginPaint(hwnd, &ps);
+    RECT rc; GetClientRect(hwnd, &rc);
+    const int W = max(1, rc.right - rc.left);
+    const int H = max(1, rc.bottom - rc.top);
+
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, W, H);
+    HBITMAP oldBmp = (HBITMAP)SelectObject(mem, bmp);
+
+    HBRUSH bg = CreateSolidBrush(kColBg);
+    FillRect(mem, &rc, bg);
+    DeleteObject(bg);
+
+    const float cx = W * 0.5f, cy = H * 0.5f;
+    const float outer = min(cx, cy) - 4.f;
+    const float inner = outer * 0.72f;
+    const float sq = inner * 1.20f;
+    const float sqL = cx - sq * 0.5f, sqT = cy - sq * 0.5f;
+
+    Bitmap canvas(W, H, PixelFormat32bppARGB);
+    Graphics gg(&canvas);
+    gg.SetSmoothingMode(SmoothingModeNone);
+    gg.Clear(Color(255, GetRValue(kColBg), GetGValue(kColBg), GetBValue(kColBg)));
+
+    BitmapData bd{};
+    Rect lockRc(0, 0, W, H);
+    if (canvas.LockBits(&lockRc, ImageLockModeWrite, PixelFormat32bppARGB, &bd) == Ok) {
+        for (int y = 0; y < H; ++y) {
+            BYTE* row = (BYTE*)bd.Scan0 + y * bd.Stride;
+            for (int x = 0; x < W; ++x) {
+                float dx = x + 0.5f - cx, dy = y + 0.5f - cy;
+                float dist = sqrtf(dx * dx + dy * dy);
+                BYTE* px = row + x * 4;
+                if (dist <= outer && dist >= inner) {
+                    float ang = atan2f(dy, dx); // -pi..pi, 0 = east
+                    float hue = ang * 180.f / kPiF;
+                    if (hue < 0.f) hue += 360.f;
+                    COLORREF c = HSVtoRGB(hue, 1.f, 1.f);
+                    px[0] = GetBValue(c); px[1] = GetGValue(c); px[2] = GetRValue(c); px[3] = 255;
+                }
+                else if (x >= (int)sqL && y >= (int)sqT &&
+                    x < (int)(sqL + sq) && y < (int)(sqT + sq)) {
+                    float s = (x - sqL) / max(1.f, sq - 1.f);
+                    float v = 1.f - (y - sqT) / max(1.f, sq - 1.f);
+                    if (s < 0.f) s = 0.f; if (s > 1.f) s = 1.f;
+                    if (v < 0.f) v = 0.f; if (v > 1.f) v = 1.f;
+                    COLORREF c = HSVtoRGB(g_cp.h, s, v);
+                    px[0] = GetBValue(c); px[1] = GetGValue(c); px[2] = GetRValue(c); px[3] = 255;
+                }
+            }
+        }
+        canvas.UnlockBits(&bd);
+    }
+
+    Graphics g(mem);
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.DrawImage(&canvas, 0, 0, W, H);
+
+    // Hue marker on ring
+    {
+        float ang = g_cp.h * kPiF / 180.f;
+        float midR = (inner + outer) * 0.5f;
+        float mx = cx + cosf(ang) * midR;
+        float my = cy + sinf(ang) * midR;
+        Pen white(Color(230, 255, 255, 255), 2.0f);
+        Pen black(Color(180, 0, 0, 0), 3.5f);
+        g.DrawEllipse(&black, mx - 7.f, my - 7.f, 14.f, 14.f);
+        g.DrawEllipse(&white, mx - 6.f, my - 6.f, 12.f, 12.f);
+    }
+    // SV marker
+    {
+        float mx = sqL + g_cp.s * sq;
+        float my = sqT + (1.f - g_cp.v) * sq;
+        Pen white(Color(230, 255, 255, 255), 2.0f);
+        Pen black(Color(180, 0, 0, 0), 3.0f);
+        g.DrawEllipse(&black, mx - 6.f, my - 6.f, 12.f, 12.f);
+        g.DrawEllipse(&white, mx - 5.f, my - 5.f, 10.f, 10.f);
+    }
+
+    BitBlt(hdc, 0, 0, W, H, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    EndPaint(hwnd, &ps);
+}
+
+static bool ColorWheelHit(HWND wheel, int x, int y, bool* onRing, bool* onSq)
+{
+    RECT rc; GetClientRect(wheel, &rc);
+    float cx = (rc.right - rc.left) * 0.5f, cy = (rc.bottom - rc.top) * 0.5f;
+    float outer = min(cx, cy) - 4.f;
+    float inner = outer * 0.72f;
+    float sq = inner * 1.20f;
+    float sqL = cx - sq * 0.5f, sqT = cy - sq * 0.5f;
+    float dx = x + 0.5f - cx, dy = y + 0.5f - cy;
+    float dist = sqrtf(dx * dx + dy * dy);
+    *onRing = (dist <= outer + 2.f && dist >= inner - 2.f);
+    *onSq = (x >= sqL && y >= sqT && x <= sqL + sq && y <= sqT + sq);
+    return *onRing || *onSq;
+}
+
+static void ColorWheelApplyAt(HWND wheel, int x, int y, bool ring, bool sq)
+{
+    RECT rc; GetClientRect(wheel, &rc);
+    float cx = (rc.right - rc.left) * 0.5f, cy = (rc.bottom - rc.top) * 0.5f;
+    float outer = min(cx, cy) - 4.f;
+    float inner = outer * 0.72f;
+    float size = inner * 1.20f;
+    float sqL = cx - size * 0.5f, sqT = cy - size * 0.5f;
+    if (ring) {
+        float ang = atan2f(y + 0.5f - cy, x + 0.5f - cx) * 180.f / kPiF;
+        if (ang < 0.f) ang += 360.f;
+        g_cp.h = ang;
+    }
+    if (sq) {
+        float s = (x - sqL) / max(1.f, size - 1.f);
+        float v = 1.f - (y - sqT) / max(1.f, size - 1.f);
+        if (s < 0.f) s = 0.f; if (s > 1.f) s = 1.f;
+        if (v < 0.f) v = 0.f; if (v > 1.f) v = 1.f;
+        g_cp.s = s; g_cp.v = v;
+    }
+    ColorPickerSyncFromHSV();
+    ColorPickerUpdateHex(g_cp.dlg);
+    ColorPickerInvalidate(g_cp.dlg);
+}
+
+static LRESULT CALLBACK ColorWheelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    WNDPROC old = (WNDPROC)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    switch (msg) {
+    case WM_ERASEBKGND:
+        return TRUE;
+    case WM_PAINT:
+        PaintColorWheel(hwnd);
+        return 0;
+    case WM_LBUTTONDOWN: {
+        int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
+        bool ring = false, sq = false;
+        ColorWheelHit(hwnd, x, y, &ring, &sq);
+        g_cp.dragRing = ring;
+        g_cp.dragSq = sq && !ring;
+        if (g_cp.dragRing || g_cp.dragSq) {
+            SetCapture(hwnd);
+            ColorWheelApplyAt(hwnd, x, y, g_cp.dragRing, g_cp.dragSq);
+        }
+        return 0;
+    }
+    case WM_MOUSEMOVE:
+        if ((g_cp.dragRing || g_cp.dragSq) && (wParam & MK_LBUTTON)) {
+            ColorWheelApplyAt(hwnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam),
+                g_cp.dragRing, g_cp.dragSq);
+        }
+        return 0;
+    case WM_LBUTTONUP:
+        g_cp.dragRing = g_cp.dragSq = false;
+        ReleaseCapture();
+        return 0;
+    default:
+        break;
+    }
+    return old ? CallWindowProcW(old, hwnd, msg, wParam, lParam) : DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+static LRESULT CALLBACK ColorSwatchProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    WNDPROC old = (WNDPROC)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if (msg == WM_ERASEBKGND) return TRUE;
+    if (msg == WM_PAINT) {
+        int id = GetDlgCtrlID(hwnd);
+        COLORREF c = (id == IDC_COLOR_NEW) ? g_cp.current : g_cp.original;
+        PaintColorSwatchStatic(hwnd, c);
+        return 0;
+    }
+    return old ? CallWindowProcW(old, hwnd, msg, wParam, lParam) : DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+static bool ParseHexColor(const wchar_t* text, COLORREF* out)
+{
+    if (!text || !out) return false;
+    while (*text == L'#' || *text == L' ') ++text;
+    auto hex = [](wchar_t c) -> int {
+        if (c >= L'0' && c <= L'9') return c - L'0';
+        if (c >= L'a' && c <= L'f') return c - L'a' + 10;
+        if (c >= L'A' && c <= L'F') return c - L'A' + 10;
+        return -1;
+    };
+    int v[6];
+    for (int i = 0; i < 6; ++i) {
+        v[i] = hex(text[i]);
+        if (v[i] < 0) return false;
+    }
+    *out = RGB((BYTE)(v[0] * 16 + v[1]), (BYTE)(v[2] * 16 + v[3]), (BYTE)(v[4] * 16 + v[5]));
+    return true;
+}
+
+static INT_PTR CALLBACK ColorPickerDlgProc(HWND dlg, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    switch (msg) {
+    case WM_INITDIALOG: {
+        g_cp.dlg = dlg;
+        EnsureUiBrushes();
+        TryEnableWin11Styling(dlg, g_uiThemeDark);
+        ApplySettingsWindowChrome(dlg, g_uiThemeDark);
+        ThemeControlTree(dlg);
+        auto subclass = [](HWND h, WNDPROC proc) {
+            if (!h) return;
+            WNDPROC old = (WNDPROC)SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)proc);
+            SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)old);
+        };
+        subclass(GetDlgItem(dlg, IDC_COLOR_WHEEL), ColorWheelProc);
+        subclass(GetDlgItem(dlg, IDC_COLOR_NEW), ColorSwatchProc);
+        subclass(GetDlgItem(dlg, IDC_COLOR_OLD), ColorSwatchProc);
+        g_cp.wheel = GetDlgItem(dlg, IDC_COLOR_WHEEL);
+        ColorPickerUpdateHex(dlg);
+        if (g_fontUiSmall)
+            SendDlgItemMessageW(dlg, IDC_COLOR_HINT, WM_SETFONT, (WPARAM)g_fontUiSmall, TRUE);
+        // Center + shrink hex so text is vertically centered
+        {
+            HWND hex = GetDlgItem(dlg, IDC_COLOR_HEX);
+            if (hex) {
+                SetWindowTheme(hex, L"", L"");
+                LONG style = GetWindowLongW(hex, GWL_STYLE);
+                style |= ES_CENTER;
+                style &= ~WS_BORDER;
+                SetWindowLongW(hex, GWL_STYLE, style);
+                LONG_PTR ex = GetWindowLongPtrW(hex, GWL_EXSTYLE);
+                if (ex & WS_EX_CLIENTEDGE)
+                    SetWindowLongPtrW(hex, GWL_EXSTYLE, ex & ~WS_EX_CLIENTEDGE);
+                if (!GetPropW(hex, L"OffsetOldProc")) {
+                    WNDPROC prev = (WNDPROC)SetWindowLongPtrW(hex, GWLP_WNDPROC, (LONG_PTR)OffsetEditProc);
+                    SetPropW(hex, L"OffsetOldProc", (HANDLE)prev);
+                }
+                if (g_fontUiBold) SendMessageW(hex, WM_SETFONT, (WPARAM)g_fontUiBold, TRUE);
+
+                TEXTMETRICW tm = {};
+                HDC hdc = GetDC(hex);
+                HFONT oldF = (HFONT)SelectObject(hdc, g_fontUiBold ? g_fontUiBold : g_fontUi);
+                GetTextMetricsW(hdc, &tm);
+                SelectObject(hdc, oldF);
+                ReleaseDC(hex, hdc);
+                const int hEdit = tm.tmHeight + 10;
+
+                RECT r; GetWindowRect(hex, &r);
+                MapWindowPoints(NULL, dlg, (LPPOINT)&r, 2);
+                int cy = (r.top + r.bottom) / 2;
+                SetWindowPos(hex, NULL, r.left, cy - hEdit / 2, r.right - r.left, hEdit,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                CenterOffsetFormatRect(hex);
+                InvalidateRect(hex, NULL, TRUE);
+            }
+        }
+        return TRUE;
+    }
+    case WM_ERASEBKGND: {
+        EnsureUiBrushes();
+        RECT rc; GetClientRect(dlg, &rc);
+        // Use surface, not near-black window bg
+        FillRect((HDC)wParam, &rc, g_brPanelLight);
+        return TRUE;
+    }
+    case WM_CTLCOLORDLG:
+    case WM_CTLCOLORSTATIC: {
+        EnsureUiBrushes();
+        HDC hdc = (HDC)wParam;
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, kColMuted);
+        SetBkColor(hdc, kColSurface);
+        return (INT_PTR)g_brPanelLight;
+    }
+    case WM_CTLCOLOREDIT: {
+        EnsureUiBrushes();
+        HDC hdc = (HDC)wParam;
+        SetBkMode(hdc, OPAQUE);
+        SetTextColor(hdc, kColText);
+        SetBkColor(hdc, kColSurface2);
+        return (INT_PTR)g_brEditDark;
+    }
+    case WM_DRAWITEM:
+        DrawOwnerButton((DRAWITEMSTRUCT*)lParam);
+        return TRUE;
+    case WM_COMMAND:
+        switch (LOWORD(wParam)) {
+        case IDOK:
+            EndDialog(dlg, IDOK);
+            return TRUE;
+        case IDCANCEL:
+            EndDialog(dlg, IDCANCEL);
+            return TRUE;
+        case IDC_COLOR_HEX:
+            if (HIWORD(wParam) == EN_CHANGE && !g_cp.syncingHex) {
+                wchar_t buf[32] = {};
+                GetDlgItemTextW(dlg, IDC_COLOR_HEX, buf, 32);
+                COLORREF c;
+                if (ParseHexColor(buf, &c)) {
+                    g_cp.current = c;
+                    RGBtoHSV(c, g_cp.h, g_cp.s, g_cp.v);
+                    ColorPickerInvalidate(dlg);
+                }
+            }
+            return TRUE;
+        }
+        break;
+    }
+    return FALSE;
+}
+
+static bool PickColorModern(HWND owner, COLORREF* inout)
+{
+    if (!inout) return false;
+    g_cp.original = *inout;
+    g_cp.current = *inout;
+    RGBtoHSV(*inout, g_cp.h, g_cp.s, g_cp.v);
+    g_cp.dragRing = g_cp.dragSq = false;
+    INT_PTR r = DialogBoxParamW(g_hInst, MAKEINTRESOURCEW(IDD_COLOR_PICKER), owner, ColorPickerDlgProc, 0);
+    if (r == IDOK) {
+        *inout = g_cp.current;
+        return true;
+    }
+    return false;
+}
+
+static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    switch (msg)
+    {
+    case WM_INITDIALOG:
+    {
+        TryEnableWin11Styling(hDlg, g_uiThemeDark);
+        ThemeControlTree(hDlg);
+
+        // Heading + section labels typography
+        HWND first = GetWindow(hDlg, GW_CHILD);
+        int staticCount = 0;
+        while (first) {
+            wchar_t cls[32] = {};
+            GetClassNameW(first, cls, 32);
+            if (_wcsicmp(cls, L"Static") == 0) {
+                if (staticCount == 0 && g_fontHeading)
+                    SendMessageW(first, WM_SETFONT, (WPARAM)g_fontHeading, TRUE);
+                else if (g_fontUiSmall)
+                    SendMessageW(first, WM_SETFONT, (WPARAM)g_fontUiSmall, TRUE);
+                ++staticCount;
+            }
+            first = GetWindow(first, GW_HWNDNEXT);
+        }
+
+        int dlgId = (int)lParam;
+
+        if (dlgId == IDD_TAB_APPEARANCE)
+        {
+            HWND hMode = GetDlgItem(hDlg, IDC_MODE_COMBO);
+            SendMessageW(hMode, CB_SETITEMHEIGHT, (WPARAM)-1, 28);
+            SendMessageW(hMode, CB_SETITEMHEIGHT, 0, 28);
+            SendMessageW(hMode, CB_RESETCONTENT, 0, 0);
+            SendMessageW(hMode, CB_ADDSTRING, 0, (LPARAM)L"PNG Image");
+            SendMessageW(hMode, CB_ADDSTRING, 0, (LPARAM)L"Programmatic Shape");
+            SendMessageW(hMode, CB_SETCURSEL, (g_set.mode == Mode::PNG) ? 0 : 1, 0);
+
+            HWND hCross = GetDlgItem(hDlg, IDC_CROSS_COMBO);
+            SendMessageW(hCross, CB_SETITEMHEIGHT, (WPARAM)-1, 28);
+            SendMessageW(hCross, CB_SETITEMHEIGHT, 0, 28);
+            SendMessageW(hCross, CB_RESETCONTENT, 0, 0);
+            if (g_set.mode == Mode::PNG) {
+                for (auto& name : g_imageNames)
+                    SendMessageW(hCross, CB_ADDSTRING, 0, (LPARAM)name.c_str());
+                SendMessageW(hCross, CB_SETCURSEL, g_set.pngIndex, 0);
+            }
+            else {
+                for (auto& name : g_shapeNames)
+                    SendMessageW(hCross, CB_ADDSTRING, 0, (LPARAM)name.c_str());
+                SendMessageW(hCross, CB_SETCURSEL, (int)g_set.shape, 0);
+            }
+
+            SetOwnCheck(GetDlgItem(hDlg, IDC_OUTLINE_CHECK), g_set.outlineEnabled);
+
+            SendMessageW(GetDlgItem(hDlg, IDC_OUTLINE_SLIDER), TBM_SETRANGE, TRUE, MAKELPARAM(1, 20));
+            SendMessageW(GetDlgItem(hDlg, IDC_OUTLINE_SLIDER), TBM_SETPOS, TRUE, g_set.outlineThickness);
+            SetDlgItemInt(hDlg, IDC_OUTLINE_LABEL, g_set.outlineThickness, FALSE);
+
+
+            SendMessageW(GetDlgItem(hDlg, IDC_SIZE_SLIDER), TBM_SETRANGE, TRUE, MAKELPARAM(1, 256));
+            SendMessageW(GetDlgItem(hDlg, IDC_SIZE_SLIDER), TBM_SETPOS, TRUE, g_set.size);
+            SetDlgItemInt(hDlg, IDC_SIZE_LABEL, g_set.size, FALSE);
+
+            SendMessageW(GetDlgItem(hDlg, IDC_THICK_SLIDER), TBM_SETRANGE, TRUE, MAKELPARAM(1, 20));
+            SendMessageW(GetDlgItem(hDlg, IDC_THICK_SLIDER), TBM_SETPOS, TRUE, g_set.thickness);
+            SetDlgItemInt(hDlg, IDC_THICK_LABEL, g_set.thickness, FALSE);
+
+            SendMessageW(GetDlgItem(hDlg, IDC_GAP_SLIDER), TBM_SETRANGE, TRUE, MAKELPARAM(0, 50));
+            SendMessageW(GetDlgItem(hDlg, IDC_GAP_SLIDER), TBM_SETPOS, TRUE, g_set.gap);
+            SetDlgItemInt(hDlg, IDC_GAP_LABEL, g_set.gap, FALSE);
+
+            SendMessageW(GetDlgItem(hDlg, IDC_OPACITY_SLIDER), TBM_SETRANGE, TRUE, MAKELPARAM(0, 255));
+            SendMessageW(GetDlgItem(hDlg, IDC_OPACITY_SLIDER), TBM_SETPOS, TRUE, g_set.opacity);
+            SetDlgItemInt(hDlg, IDC_OPACITY_LABEL, g_set.opacity, FALSE);
+
+            SetDlgItemInt(hDlg, IDC_OFFSETX_EDIT, g_set.offsetX, TRUE);
+            SetDlgItemInt(hDlg, IDC_OFFSETY_EDIT, g_set.offsetY, TRUE);
+            LayoutSquarePresets(hDlg);
+            LayoutOffsetEdits(hDlg);
+            StyleSectionLabels(hDlg);
+            UpdateAppearanceControlEnable(hDlg);
+        }
+        else if (dlgId == IDD_TAB_BEHAVIOR)
+        {
+            SetOwnCheck(GetDlgItem(hDlg, IDC_SHOWONSTART), g_set.showOnStart);
+            SetOwnCheck(GetDlgItem(hDlg, IDC_FOLLOW), g_set.followMonitor);
+            SetOwnCheck(GetDlgItem(hDlg, IDC_EDITMODE), g_set.editMode);
+            SetOwnCheck(GetDlgItem(hDlg, IDC_RIGHTHIDE), g_set.rightHide);
+            SendMessageW(GetDlgItem(hDlg, IDC_RMB_DELAY_SLIDER), TBM_SETRANGE, TRUE, MAKELPARAM(0, 2000));
+            SendMessageW(GetDlgItem(hDlg, IDC_RMB_DELAY_SLIDER), TBM_SETPOS, TRUE, g_set.rmbHideDelay);
+            SetDlgItemInt(hDlg, IDC_RMB_DELAY_LABEL, g_set.rmbHideDelay, FALSE);
+
+            DestroyBehaviorTooltip();
+            g_hBehaviorTooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, NULL,
+                WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+                CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+                hDlg, NULL, g_hInst, NULL);
+            if (g_hBehaviorTooltip) {
+                SetWindowPos(g_hBehaviorTooltip, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                auto addTip = [&](int id, const wchar_t* t) {
+                    HWND hc = GetDlgItem(hDlg, id);
+                    if (!hc) return;
+                    TOOLINFOW ti = { sizeof(ti) };
+                    ti.uFlags = TTF_SUBCLASS | TTF_IDISHWND;
+                    ti.hwnd = hc;
+                    ti.uId = (UINT_PTR)hc;
+                    ti.lpszText = (LPWSTR)t;
+                    SendMessageW(g_hBehaviorTooltip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+                };
+                addTip(IDC_SHOWONSTART, L"Show the crosshair when the app starts.");
+                addTip(IDC_FOLLOW, L"Move the overlay to the monitor that contains the active window.");
+                addTip(IDC_EDITMODE, L"Turn off click-through so you can drag the overlay.");
+                addTip(IDC_RIGHTHIDE, L"Hide the crosshair while the right mouse button is held.");
+                addTip(IDC_RMB_DELAY_SLIDER, L"Delay in milliseconds before hiding after RMB press.");
+            }
+            StyleSectionLabels(hDlg);
+        }
+        else if (dlgId == IDD_TAB_PROFILES)
+        {
+            HWND hCombo = GetDlgItem(hDlg, IDC_PROFILE_COMBO);
+            SendMessageW(hCombo, CB_SETITEMHEIGHT, (WPARAM)-1, 28);
+            SendMessageW(hCombo, CB_SETITEMHEIGHT, 0, 28);
+            LoadProfileList(hCombo);
+            SendMessageW(hCombo, CB_SETCURSEL, 0, 0);
+            UpdateHotkeyLabels(hDlg);
+            StyleSectionLabels(hDlg);
+        }
+        return TRUE;
+    }
+    case WM_ERASEBKGND:
+    {
+        PaintTabDecor(hDlg, (HDC)wParam);
+        return TRUE;
+    }
+    case WM_CTLCOLORDLG:
+    {
+        EnsureUiBrushes();
+        HDC hdc = (HDC)wParam;
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, kColText);
+        SetBkColor(hdc, kColSurface);
+        return (INT_PTR)g_brPanelLight;
+    }
+    case WM_CTLCOLORSTATIC:
+    {
+        EnsureUiBrushes();
+        HDC hdc = (HDC)wParam;
+        HWND hCtl = (HWND)lParam;
+        SetBkMode(hdc, TRANSPARENT);
+        const int cid = GetDlgCtrlID(hCtl);
+        const bool isSec = (cid >= IDC_SEC_SHAPE && cid <= IDC_SEC_HOTKEY2);
+        const bool isTitle = (cid == IDC_PAGE_TITLE);
+        const bool isSub = (cid == IDC_PAGE_SUBTITLE);
+        const bool isValue =
+            (cid == IDC_SIZE_LABEL || cid == IDC_THICK_LABEL || cid == IDC_GAP_LABEL ||
+             cid == IDC_OPACITY_LABEL || cid == IDC_OUTLINE_LABEL || cid == IDC_RMB_DELAY_LABEL ||
+             cid == IDC_HOTKEY_TOGGLE_DISP || cid == IDC_HOTKEY_CYCLE_DISP);
+        if (isTitle || isSec) SetTextColor(hdc, kColText);
+        else if (isSub) SetTextColor(hdc, kColMuted);
+        else if (isValue) SetTextColor(hdc, kColText);
+        else SetTextColor(hdc, kColMuted);
+        SetBkColor(hdc, kColSurface);
+        return (INT_PTR)g_brPanelLight;
+    }
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX:
+    {
+        EnsureUiBrushes();
+        HDC hdc = (HDC)wParam;
+        SetBkMode(hdc, OPAQUE);
+        SetTextColor(hdc, kColText);
+        SetBkColor(hdc, kColSurface2);
+        return (INT_PTR)g_brEditDark;
+    }
+    case WM_CTLCOLORBTN:
+    {
+        EnsureUiBrushes();
+        HDC hdc = (HDC)wParam;
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, kColText);
+        SetBkColor(hdc, kColSurface);
+        return (INT_PTR)g_brPanelLight;
+    }
+    case WM_MEASUREITEM:
+    {
+        MEASUREITEMSTRUCT* mis = (MEASUREITEMSTRUCT*)lParam;
+        if (mis && mis->CtlType == ODT_COMBOBOX) {
+            mis->itemHeight = 28;
+            return TRUE;
+        }
+        break;
+    }
+    case WM_DRAWITEM:
+    {
+        DRAWITEMSTRUCT* dis = (DRAWITEMSTRUCT*)lParam;
+        if (dis && dis->CtlType == ODT_COMBOBOX) {
+            DrawOwnerCombo(dis);
+            return TRUE;
+        }
+        DrawOwnerButton(dis);
+        return TRUE;
+    }
+    case WM_COMMAND:
+        switch (LOWORD(wParam))
+        {
+        case IDC_MODE_COMBO:
+            if (HIWORD(wParam) == CBN_DROPDOWN || HIWORD(wParam) == CBN_CLOSEUP ||
+                HIWORD(wParam) == CBN_SELCHANGE) {
+                HWND h = GetDlgItem(hDlg, IDC_MODE_COMBO);
+                if (h) InvalidateRect(h, NULL, FALSE);
+            }
+            if (HIWORD(wParam) == CBN_SELCHANGE) {
+                int sel = (int)SendMessageW(GetDlgItem(hDlg, IDC_MODE_COMBO), CB_GETCURSEL, 0, 0);
+                g_set.mode = (sel == 0) ? Mode::PNG : Mode::SHAPE;
+                HWND hCross = GetDlgItem(hDlg, IDC_CROSS_COMBO);
+                SendMessageW(hCross, CB_RESETCONTENT, 0, 0);
+                if (g_set.mode == Mode::PNG) {
+                    for (auto& name : g_imageNames)
+                        SendMessageW(hCross, CB_ADDSTRING, 0, (LPARAM)name.c_str());
+                    SendMessageW(hCross, CB_SETCURSEL, g_set.pngIndex, 0);
+                }
+                else {
+                    for (auto& name : g_shapeNames)
+                        SendMessageW(hCross, CB_ADDSTRING, 0, (LPARAM)name.c_str());
+                    SendMessageW(hCross, CB_SETCURSEL, (int)g_set.shape, 0);
+                }
+                UpdateAppearanceControlEnable(hDlg);
+                RefreshSettingsPreview(hDlg);
+                RenderOverlay();
+            }
+            break;
+
+        case IDC_CROSS_COMBO:
+            if (HIWORD(wParam) == CBN_DROPDOWN || HIWORD(wParam) == CBN_CLOSEUP ||
+                HIWORD(wParam) == CBN_SELCHANGE) {
+                HWND h = GetDlgItem(hDlg, IDC_CROSS_COMBO);
+                if (h) InvalidateRect(h, NULL, FALSE);
+            }
+            if (HIWORD(wParam) == CBN_SELCHANGE) {
+                int idx = (int)SendMessageW(GetDlgItem(hDlg, IDC_CROSS_COMBO), CB_GETCURSEL, 0, 0);
+                if (g_set.mode == Mode::PNG) g_set.pngIndex = idx;
+                else g_set.shape = (ShapeType)idx;
+                RefreshSettingsPreview(hDlg);
+                RenderOverlay();
+            }
+            break;
+
+        case IDC_COLOR_BUTTON:
+        {
+            if (PickColorModern(hDlg, &g_set.color)) {
+                InvalidateRect(GetDlgItem(hDlg, IDC_COLOR_BUTTON), NULL, FALSE);
+                for (int i = 0; i < 6; ++i)
+                    InvalidateRect(GetDlgItem(hDlg, IDC_PRESET_COLOR0 + i), NULL, FALSE);
+                RefreshSettingsPreview(hDlg);
+                RenderOverlay();
+            }
+            break;
+        }
+        case IDC_PRESET_COLOR0:
+        case IDC_PRESET_COLOR1:
+        case IDC_PRESET_COLOR2:
+        case IDC_PRESET_COLOR3:
+        case IDC_PRESET_COLOR4:
+        case IDC_PRESET_COLOR5:
+        {
+            static const COLORREF kPresets[6] = {
+                RGB(255, 255, 255), RGB(0, 255, 128), RGB(0, 200, 255),
+                RGB(255, 60, 60), RGB(255, 200, 0), RGB(180, 100, 255)
+            };
+            int idx = LOWORD(wParam) - IDC_PRESET_COLOR0;
+            if (idx >= 0 && idx < 6) {
+                g_set.color = kPresets[idx];
+                InvalidateRect(GetDlgItem(hDlg, IDC_COLOR_BUTTON), NULL, FALSE);
+                for (int i = 0; i < 6; ++i)
+                    InvalidateRect(GetDlgItem(hDlg, IDC_PRESET_COLOR0 + i), NULL, FALSE);
+                RefreshSettingsPreview(hDlg);
+                RenderOverlay();
+            }
+            break;
+        }
+
+        case IDC_OFFSETX_EDIT:
+        case IDC_OFFSETY_EDIT:
+            if (HIWORD(wParam) == EN_CHANGE) {
+                BOOL ok = FALSE;
+                int v = (int)GetDlgItemInt(hDlg, LOWORD(wParam), &ok, TRUE);
+                if (ok) {
+                    if (LOWORD(wParam) == IDC_OFFSETX_EDIT) g_set.offsetX = v;
+                    else g_set.offsetY = v;
+                    RefreshSettingsPreview(hDlg);
+                    RenderOverlay();
+                }
+            }
+            break;
+
+        case IDC_THEME_DARK:
+            if (!g_uiThemeDark) {
+                ApplyUiTheme(true);
+                RefreshOpenUiChrome();
+            }
+            return TRUE;
+        case IDC_THEME_LIGHT:
+            if (g_uiThemeDark) {
+                ApplyUiTheme(false);
+                RefreshOpenUiChrome();
+            }
+            return TRUE;
+        case IDC_SHOWONSTART:
+        case IDC_FOLLOW:
+        case IDC_EDITMODE:
+        case IDC_RIGHTHIDE:
+        case IDC_OUTLINE_CHECK:
+        {
+            HWND hBtn = GetDlgItem(hDlg, LOWORD(wParam));
+            if (hBtn && IsOwnCheckId(LOWORD(wParam))) {
+                SetOwnCheck(hBtn, !GetOwnCheck(hBtn));
+            }
+            if (LOWORD(wParam) == IDC_OUTLINE_CHECK) {
+                g_set.outlineEnabled = GetOwnCheck(GetDlgItem(hDlg, IDC_OUTLINE_CHECK));
+                if (g_hSettingsDlg) {
+                    UpdateColorRailVisibility(g_hSettingsDlg);
+                    InvalidateRect(g_hSettingsDlg, NULL, FALSE);
+                }
+                RefreshSettingsPreview(hDlg);
+                RenderOverlay();
+                break;
+            }
+            g_set.showOnStart = GetOwnCheck(GetDlgItem(hDlg, IDC_SHOWONSTART));
+            g_set.followMonitor = GetOwnCheck(GetDlgItem(hDlg, IDC_FOLLOW));
+            g_set.editMode = GetOwnCheck(GetDlgItem(hDlg, IDC_EDITMODE));
+            g_set.rightHide = GetOwnCheck(GetDlgItem(hDlg, IDC_RIGHTHIDE));
+            if (LOWORD(wParam) == IDC_EDITMODE)
+                ApplyWindowStyles();
+            break;
+        }
+
+        case IDC_OUTLINE_COLOR:   
+        {
+            if (PickColorModern(hDlg, &g_set.outlineColor)) {
+                InvalidateRect(GetDlgItem(hDlg, IDC_OUTLINE_COLOR), NULL, FALSE);
+                RefreshSettingsPreview(hDlg);
+                RenderOverlay();
+            }
+            break;
+        }
+        case IDC_PROFILE_SAVE:
+        {
+            wchar_t name[128];
+            GetProfileNameFromCombo(hDlg, name, 128);
+            if (wcslen(name) > 0) {
+                SaveProfile(name, g_set);
+                HWND cb = GetDlgItem(hDlg, IDC_PROFILE_COMBO);
+                LoadProfileList(cb);
+                int idx = (int)SendMessageW(cb, CB_FINDSTRINGEXACT, (WPARAM)-1, (LPARAM)name);
+                if (idx != CB_ERR)
+                    SendMessageW(cb, CB_SETCURSEL, idx, 0);
+                else
+                    SendMessageW(cb, CB_SETCURSEL, 0, 0);
+            }
+            break;
+        }
+        case IDC_PROFILE_DELETE:
+        {
+            wchar_t name[128];
+            GetProfileNameFromCombo(hDlg, name, 128);
+            if (wcslen(name) > 0) {
+                std::wstring section = L"profile_" + std::wstring(name);
+                WritePrivateProfileStringW(section.c_str(), NULL, NULL, ProfilesPath().c_str());
+                WritePrivateProfileStringW(NULL, NULL, NULL, ProfilesPath().c_str());
+                LoadProfileList(GetDlgItem(hDlg, IDC_PROFILE_COMBO));
+            }
+            break;
+        }
+        case IDC_PROFILE_COMBO:
+            if (HIWORD(wParam) == CBN_DROPDOWN || HIWORD(wParam) == CBN_CLOSEUP)
+                InvalidateRect(GetDlgItem(hDlg, IDC_PROFILE_COMBO), NULL, FALSE);
+            if (HIWORD(wParam) == CBN_SELCHANGE) {
+                int idx = (int)SendMessageW(GetDlgItem(hDlg, IDC_PROFILE_COMBO), CB_GETCURSEL, 0, 0);
+                if (idx >= 0) {
+                    wchar_t buf[256];
+                    SendMessageW(GetDlgItem(hDlg, IDC_PROFILE_COMBO), CB_GETLBTEXT, idx, (LPARAM)buf);
+                    g_set = LoadProfile(buf);
+                    ApplyWindowStyles();
+                    RenderOverlay();
+                    HWND hSettings = GetParent(hDlg);
+                    if (hSettings) {
+                        for (int i = 0; i < 3; ++i)
+                            RecreateSettingsTab(hSettings, i);
+                        SwitchTab(hSettings, g_settingsNav);
+                    }
+                }
+            }
+            break;
+
+        case IDC_HOTKEY_TOGGLE_SET:
+            if (DialogBoxParamW(g_hInst, MAKEINTRESOURCEW(IDD_HOTKEY_CAPTURE), hDlg, HotkeyCapDlgProc, 0) == IDOK) {
+                g_toggle_mod = g_capture_mod;
+                g_toggle_vk = g_capture_vk;
+                RegisterOverlayHotkeys();
+                UpdateHotkeyLabels(hDlg);
+            }
+            break;
+        case IDC_HOTKEY_CYCLE_SET:
+            if (DialogBoxParamW(g_hInst, MAKEINTRESOURCEW(IDD_HOTKEY_CAPTURE), hDlg, HotkeyCapDlgProc, 0) == IDOK) {
+                g_cycle_mod = g_capture_mod;
+                g_cycle_vk = g_capture_vk;
+                RegisterOverlayHotkeys();
+                UpdateHotkeyLabels(hDlg);
+            }
+            break;
+        case IDC_HOTKEY_TOGGLE_CLEAR:
+            g_toggle_mod = g_toggle_vk = 0;
+            RegisterOverlayHotkeys();
+            UpdateHotkeyLabels(hDlg);
+            break;
+        case IDC_HOTKEY_CYCLE_CLEAR:
+            g_cycle_mod = g_cycle_vk = 0;
+            RegisterOverlayHotkeys();
+            UpdateHotkeyLabels(hDlg);
+            break;
+
+        case IDC_RESET_DEFAULTS:
+            EnsureDefaultSettings();
+            SaveSettingsToConfig();
+            g_settingsSnapshot = g_set;
+            g_snapToggleMod = g_toggle_mod;
+            g_snapToggleVk = g_toggle_vk;
+            g_snapCycleMod = g_cycle_mod;
+            g_snapCycleVk = g_cycle_vk;
+            ApplyWindowStyles();
+            RegisterOverlayHotkeys();
+            RenderOverlay();
+            {
+                HWND hParent = GetParent(hDlg);
+                if (hParent) {
+                    for (int i = 0; i < 3; ++i)
+                        RecreateSettingsTab(hParent, i);
+                    SwitchTab(hParent, g_settingsNav);
+                }
+            }
+            break;
+        }
+        break;
+
+    case WM_HSCROLL:
+    {
+        HWND hCtl = (HWND)lParam;
+        int pos = (int)SendMessageW(hCtl, TBM_GETPOS, 0, 0);
+
+        if (hCtl == GetDlgItem(hDlg, IDC_SIZE_SLIDER)) {
+            g_set.size = pos;
+            SetDlgItemInt(hDlg, IDC_SIZE_LABEL, pos, FALSE);
+        }
+        else if (hCtl == GetDlgItem(hDlg, IDC_THICK_SLIDER)) {
+            g_set.thickness = pos;
+            SetDlgItemInt(hDlg, IDC_THICK_LABEL, pos, FALSE);
+        }
+        else if (hCtl == GetDlgItem(hDlg, IDC_GAP_SLIDER)) {
+            g_set.gap = pos;
+            SetDlgItemInt(hDlg, IDC_GAP_LABEL, pos, FALSE);
+        }
+        else if (hCtl == GetDlgItem(hDlg, IDC_OPACITY_SLIDER)) {
+            g_set.opacity = pos;
+            SetDlgItemInt(hDlg, IDC_OPACITY_LABEL, pos, FALSE);
+        }
+        else if (hCtl == GetDlgItem(hDlg, IDC_OUTLINE_SLIDER)) {
+            g_set.outlineThickness = pos;
+            SetDlgItemInt(hDlg, IDC_OUTLINE_LABEL, pos, FALSE);
+        }
+        else if (hCtl == GetDlgItem(hDlg, IDC_RMB_DELAY_SLIDER)) {
+            g_set.rmbHideDelay = pos;
+            SetDlgItemInt(hDlg, IDC_RMB_DELAY_LABEL, pos, FALSE);
+        }
+
+        RefreshSettingsPreview(hDlg);
+        RequestLiveVisuals(hDlg, LOWORD(wParam) == TB_ENDTRACK);
+    }
+    break;
+
+    }
+    return FALSE;
+}
+
+
+
+static void PositionTabPage(HWND parent, HWND page)
+{
+    if (!parent || !page) return;
+    HWND hHost = GetDlgItem(parent, IDC_CONTENT_HOST);
+    RECT rc = {};
+    if (hHost) {
+        GetWindowRect(hHost, &rc);
+        MapWindowPoints(NULL, parent, (LPPOINT)&rc, 2);
+    }
+    else {
+        RECT u = { 168, 20, 168 + 380, 440 };
+        MapDlgU(parent, &u);
+        rc = u;
+    }
+    SetWindowPos(page, HWND_TOP,
+        rc.left, rc.top,
+        rc.right - rc.left,
+        rc.bottom - rc.top,
+        SWP_NOACTIVATE);
+}
+
+static void RecreateSettingsTab(HWND parent, int index)
+{
+    if (!parent || index < 0 || index > 2) return;
+    const int dlgIds[3] = { IDD_TAB_APPEARANCE, IDD_TAB_BEHAVIOR, IDD_TAB_PROFILES };
+    if (g_hSettingsTabs[index]) {
+        if (g_hCurrentTab == g_hSettingsTabs[index])
+            g_hCurrentTab = NULL;
+        DestroyWindow(g_hSettingsTabs[index]);
+        g_hSettingsTabs[index] = NULL;
+    }
+    g_hSettingsTabs[index] = CreateDialogParamW(
+        g_hInst, MAKEINTRESOURCEW(dlgIds[index]), parent, TabChildProc, (LPARAM)dlgIds[index]);
+    if (!g_hSettingsTabs[index]) return;
+    LONG st = GetWindowLongW(g_hSettingsTabs[index], GWL_STYLE);
+    SetWindowLongW(g_hSettingsTabs[index], GWL_STYLE, st | WS_CLIPSIBLINGS | WS_CLIPCHILDREN);
+    PositionTabPage(parent, g_hSettingsTabs[index]);
+    ThemeControlTree(g_hSettingsTabs[index]);
+    ShowWindow(g_hSettingsTabs[index], (index == g_settingsNav) ? SW_SHOW : SW_HIDE);
+    if (index == g_settingsNav) {
+        g_hCurrentTab = g_hSettingsTabs[index];
+        InvalidateRect(g_hSettingsTabs[index], NULL, TRUE);
+    }
+}
+
+static void EnsureSettingsTabs(HWND parent)
+{
+    // Only the active tab exists — prevents stacked-text bleed from sibling pages
+    for (int i = 0; i < 3; ++i) {
+        if (i == g_settingsNav) {
+            if (!g_hSettingsTabs[i])
+                RecreateSettingsTab(parent, i);
+            else
+                PositionTabPage(parent, g_hSettingsTabs[i]);
+        }
+        else if (g_hSettingsTabs[i]) {
+            if (g_hCurrentTab == g_hSettingsTabs[i])
+                g_hCurrentTab = NULL;
+            DestroyWindow(g_hSettingsTabs[i]);
+            g_hSettingsTabs[i] = NULL;
+        }
+    }
+}
+
+static void SwitchTab(HWND hParent, int tabIndex)
+{
+    if (!hParent || tabIndex < 0 || tabIndex > 2) return;
+    DestroyBehaviorTooltip();
+    g_settingsNav = tabIndex;
+
+    for (int i = 0; i < 3; ++i) {
+        if (i == tabIndex) continue;
+        if (g_hSettingsTabs[i]) {
+            if (g_hCurrentTab == g_hSettingsTabs[i])
+                g_hCurrentTab = NULL;
+            DestroyWindow(g_hSettingsTabs[i]);
+            g_hSettingsTabs[i] = NULL;
+        }
+    }
+
+    UpdateNavSelection(hParent, tabIndex);
+    RecreateSettingsTab(hParent, tabIndex);
+    g_hCurrentTab = g_hSettingsTabs[tabIndex];
+    if (g_hCurrentTab) {
+        ShowWindow(g_hCurrentTab, SW_SHOW);
+        InvalidateRect(g_hCurrentTab, NULL, TRUE);
+    }
+
+    HWND hPreview = GetDlgItem(hParent, IDC_PREVIEW);
+    if (hPreview)
+        InvalidateRect(hPreview, NULL, FALSE);
+}
+
+static void DestroySettingsTabs()
+{
+    for (int i = 0; i < 3; ++i) {
+        if (g_hSettingsTabs[i]) {
+            DestroyWindow(g_hSettingsTabs[i]);
+            g_hSettingsTabs[i] = NULL;
+        }
+    }
+    g_hCurrentTab = NULL;
+    g_hSettingsDlg = NULL;
+}
+
+
+
+static INT_PTR CALLBACK SettingsDlgProc(HWND dlg, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    static HWND hPreview = NULL;
+
+    switch (msg)
+    {
+    case WM_INITDIALOG:
+    {
+        EnsureUiBrushes();
+        g_snapThemeDark = g_uiThemeDark;
+        g_settingsDialogOpen = true;
+        g_settingsNav = 0;
+        g_hSettingsDlg = dlg;
+        g_settingsSnapshot = g_set;
+        g_snapToggleMod = g_toggle_mod;
+        g_snapToggleVk = g_toggle_vk;
+        g_snapCycleMod = g_cycle_mod;
+        g_snapCycleVk = g_cycle_vk;
+
+        TryEnableWin11Styling(dlg, g_uiThemeDark);
+        ApplySettingsWindowChrome(dlg, g_uiThemeDark);
+        ThemeControlTree(dlg);
+
+        HWND host = GetDlgItem(dlg, IDC_CONTENT_HOST);
+        if (host) ShowWindow(host, SW_HIDE);
+
+        if (g_fontUiSmall) {
+            SendDlgItemMessageW(dlg, IDC_PREVIEW_TITLE, WM_SETFONT, (WPARAM)g_fontUiSmall, TRUE);
+            SendDlgItemMessageW(dlg, IDC_FOOTER_HINT, WM_SETFONT, (WPARAM)g_fontUiSmall, TRUE);
+        }
+
+        hPreview = GetDlgItem(dlg, IDC_PREVIEW);
+        if (hPreview) {
+            g_PreviewOrigProc = (WNDPROC)SetWindowLongPtrW(
+                hPreview, GWLP_WNDPROC, (LONG_PTR)PreviewProc);
+        }
+
+        EnsureSettingsTabs(dlg);
+        SwitchTab(dlg, 0);
+
+        LayoutSquarePresets(dlg);
+        UpdateColorRailVisibility(dlg);
+        if (g_fontUiBold)
+            SendDlgItemMessageW(dlg, IDC_COLOR_TITLE, WM_SETFONT, (WPARAM)g_fontUiBold, TRUE);
+        if (g_fontUiSmall)
+            SendDlgItemMessageW(dlg, IDC_OUTLINE_COLOR_LBL, WM_SETFONT, (WPARAM)g_fontUiSmall, TRUE);
+
+        RECT rc; GetWindowRect(dlg, &rc);
+        int ww = rc.right - rc.left, hh = rc.bottom - rc.top;
+        int sx = GetSystemMetrics(SM_CXSCREEN), sy = GetSystemMetrics(SM_CYSCREEN);
+        SetWindowPos(dlg, NULL, (sx - ww) / 2, (sy - hh) / 2, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+
+        if (hPreview) {
+            InvalidateRect(hPreview, NULL, FALSE);
+            UpdateWindow(hPreview);
+        }
+        return TRUE;
+    }
+
+    case WM_TIMER:
+        if (wParam == kLivePreviewTimer) {
+            KillTimer(dlg, kLivePreviewTimer);
+            if (g_livePreviewPending) {
+                g_livePreviewPending = false;
+                g_lastLivePreviewMs = GetTickCount();
+                RenderOverlay();
+                HWND prev = GetDlgItem(dlg, IDC_PREVIEW);
+                if (prev) InvalidateRect(prev, NULL, FALSE);
+            }
+            return TRUE;
+        }
+        break;
+
+    case WM_ERASEBKGND:
+        EnsureUiBrushes();
+        PaintSettingsChrome(dlg, (HDC)wParam);
+        return TRUE;
+
+    case WM_PAINT:
+    {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(dlg, &ps);
+        EnsureUiBrushes();
+        PaintSettingsChrome(dlg, hdc);
+        EndPaint(dlg, &ps);
+        return TRUE;
+    }
+
+    case WM_CTLCOLORDLG:
+    {
+        EnsureUiBrushes();
+        HDC hdc = (HDC)wParam;
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, kColText);
+        SetBkColor(hdc, kColBg);
+        return (INT_PTR)g_brPanelDark;
+    }
+    case WM_CTLCOLORSTATIC:
+    {
+        HWND hCtl = (HWND)lParam;
+        HDC hdc = (HDC)wParam;
+        EnsureUiBrushes();
+        int id = GetDlgCtrlID(hCtl);
+        if (id == IDC_PREVIEW) {
+            SetBkMode(hdc, OPAQUE);
+            SetBkColor(hdc, kColPreviewBg);
+            return (INT_PTR)g_brPreviewBg;
+        }
+        SetBkMode(hdc, TRANSPARENT);
+        // Labels on the color card must use surface brush — bg brush = black bars
+        if (id == IDC_COLOR_TITLE || id == IDC_OUTLINE_COLOR_LBL) {
+            SetTextColor(hdc, id == IDC_COLOR_TITLE ? kColText : kColMuted);
+            SetBkColor(hdc, kColSurface);
+            return (INT_PTR)g_brPanelLight;
+        }
+        if (id == IDC_COLOR_TITLE) SetTextColor(hdc, kColText);
+        else SetTextColor(hdc, kColMuted);
+        SetBkColor(hdc, kColBg);
+        return (INT_PTR)g_brPanelDark;
+    }
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX:
+    {
+        EnsureUiBrushes();
+        HDC hdc = (HDC)wParam;
+        SetBkMode(hdc, OPAQUE);
+        SetTextColor(hdc, kColText);
+        SetBkColor(hdc, kColSurface2);
+        return (INT_PTR)g_brEditDark;
+    }
+    case WM_CTLCOLORBTN:
+    {
+        EnsureUiBrushes();
+        HDC hdc = (HDC)wParam;
+        HWND hCtl = (HWND)lParam;
+        int id = GetDlgCtrlID(hCtl);
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, kColText);
+        if (id == IDC_COLOR_BUTTON || id == IDC_OUTLINE_COLOR ||
+            (id >= IDC_PRESET_COLOR0 && id <= IDC_PRESET_COLOR5)) {
+            SetBkColor(hdc, kColSurface);
+            return (INT_PTR)g_brPanelLight;
+        }
+        SetBkColor(hdc, kColBg);
+        return (INT_PTR)g_brPanelDark;
+    }
+    case WM_DRAWITEM:
+        DrawOwnerButton((DRAWITEMSTRUCT*)lParam);
+        return TRUE;
+
+    case WM_CLOSE:
+        g_settingsDialogOpen = false;
+        DestroySettingsTabs();
+        RestoreSettingsDialogSnapshot();
+        EndDialog(dlg, IDCANCEL);
+        return TRUE;
+
+    case WM_COMMAND:
+        switch (LOWORD(wParam))
+        {
+        case IDCANCEL:
+            g_settingsDialogOpen = false;
+            DestroySettingsTabs();
+            RestoreSettingsDialogSnapshot();
+            EndDialog(dlg, IDCANCEL);
+            return TRUE;
+        case IDC_NAV_APPEARANCE:
+            SwitchTab(dlg, 0);
+            return TRUE;
+        case IDC_NAV_BEHAVIOR:
+            SwitchTab(dlg, 1);
+            return TRUE;
+        case IDC_NAV_PROFILES:
+            SwitchTab(dlg, 2);
+            return TRUE;
+        case IDC_COLOR_BUTTON:
+        {
+            if (PickColorModern(dlg, &g_set.color)) {
+                InvalidateRect(GetDlgItem(dlg, IDC_COLOR_BUTTON), NULL, FALSE);
+                for (int i = 0; i < 6; ++i)
+                    InvalidateRect(GetDlgItem(dlg, IDC_PRESET_COLOR0 + i), NULL, FALSE);
+                if (g_hCurrentTab) RefreshSettingsPreview(g_hCurrentTab);
+                RenderOverlay();
+            }
+            return TRUE;
+        }
+        case IDC_PRESET_COLOR0:
+        case IDC_PRESET_COLOR1:
+        case IDC_PRESET_COLOR2:
+        case IDC_PRESET_COLOR3:
+        case IDC_PRESET_COLOR4:
+        case IDC_PRESET_COLOR5:
+        {
+            static const COLORREF kPresets[6] = {
+                RGB(255, 255, 255), RGB(0, 255, 128), RGB(0, 200, 255),
+                RGB(255, 60, 60), RGB(255, 200, 0), RGB(180, 100, 255)
+            };
+            int idx = LOWORD(wParam) - IDC_PRESET_COLOR0;
+            if (idx >= 0 && idx < 6) {
+                g_set.color = kPresets[idx];
+                InvalidateRect(GetDlgItem(dlg, IDC_COLOR_BUTTON), NULL, FALSE);
+                for (int i = 0; i < 6; ++i)
+                    InvalidateRect(GetDlgItem(dlg, IDC_PRESET_COLOR0 + i), NULL, FALSE);
+                if (g_hCurrentTab) RefreshSettingsPreview(g_hCurrentTab);
+                RenderOverlay();
+            }
+            return TRUE;
+        }
+        case IDC_OUTLINE_COLOR:
+        {
+            if (PickColorModern(dlg, &g_set.outlineColor)) {
+                InvalidateRect(GetDlgItem(dlg, IDC_OUTLINE_COLOR), NULL, FALSE);
+                if (g_hCurrentTab) RefreshSettingsPreview(g_hCurrentTab);
+                RenderOverlay();
+            }
+            return TRUE;
+        }
+        case IDOK:
+            g_settingsDialogOpen = false;
+            DestroySettingsTabs();
+            SaveSettingsToConfig();
+            ApplyWindowStyles();
+            RegisterOverlayHotkeys();
+            EndDialog(dlg, IDOK);
+            return TRUE;
+        }
+        break;
+
+    case WM_DESTROY:
+        g_settingsDialogOpen = false;
+        DestroySettingsTabs();
+        break;
+    }
+    return FALSE;
+}
+
+// ---------- Apply window styles ----------
+static void ApplyWindowStyles()
+{
+    LONG ex = GetWindowLongW(g_hOverlay, GWL_EXSTYLE);
+    if (!g_set.editMode) ex |= WS_EX_TRANSPARENT; else ex &= ~WS_EX_TRANSPARENT;
+    ex |= WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
+    SetWindowLongW(g_hOverlay, GWL_EXSTYLE, ex);
+    RenderOverlay();
+}
+
+// ---------- Low-level mouse hook ----------
+LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam)
+{
+    if (nCode >= 0 && g_set.rightHide)
+    {
+        if (wParam == WM_RBUTTONDOWN) PostMessageW(g_hOverlay, WM_USER + 201, 0, 0);
+        else if (wParam == WM_RBUTTONUP) PostMessageW(g_hOverlay, WM_USER + 202, 0, 0);
+    }
+    return CallNextHookEx(g_mouseHook, nCode, wParam, lParam);
+}
+
+// ---------- Preview ----------
+static void PaintPreviewControl(HWND hPreview, HDC hdc,
+    bool isPng, int idx, COLORREF color, int size, int thickness, int gap, int opacity)
+{
+    RECT rc; GetClientRect(hPreview, &rc);
+    const int w = max(1, rc.right - rc.left);
+    const int h = max(1, rc.bottom - rc.top);
+
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
+    HBITMAP oldBmp = (HBITMAP)SelectObject(mem, bmp);
+
+    // Clear with dialog bg so AA round corners blend cleanly
+    HBRUSH clear = CreateSolidBrush(kColBg);
+    FillRect(mem, &rc, clear);
+    DeleteObject(clear);
+
+    // Preview surface is always dark (readable crosshair in light + dark UI)
+    const COLORREF previewBg = RGB(16, 16, 20);
+    const COLORREF previewCell = RGB(42, 42, 50);
+    const int radius = 20;
+    FillRoundRectGdi(mem, rc, radius, previewBg, previewBg);
+
+    // Checkerboard clipped to rounded interior via GDI+
+    {
+        Graphics gClip(mem);
+        gClip.SetSmoothingMode(SmoothingModeAntiAlias);
+        GraphicsPath clipPath;
+        const int d = radius * 2;
+        clipPath.AddArc(1, 1, d, d, 180, 90);
+        clipPath.AddArc(w - d - 2, 1, d, d, 270, 90);
+        clipPath.AddArc(w - d - 2, h - d - 2, d, d, 0, 90);
+        clipPath.AddArc(1, h - d - 2, d, d, 90, 90);
+        clipPath.CloseFigure();
+        gClip.SetClip(&clipPath);
+
+        const int cell = 12;
+        SolidBrush cellBr(Color(255, GetRValue(previewCell), GetGValue(previewCell), GetBValue(previewCell)));
+        for (int y = 0; y < h; y += cell) {
+            for (int x = 0; x < w; x += cell) {
+                if (((x / cell) + (y / cell)) & 1)
+                    gClip.FillRectangle(&cellBr, x, y, min(cell, w - x), min(cell, h - y));
+            }
+        }
+    }
+
+    Graphics g(mem);
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetClip(Rect(4, 4, w - 8, h - 8));
+
+    int box = min(w, h);
+    int maxHalf = max(8, box / 2 - 12);
+    int previewSize = min(size, maxHalf);
+
+    int cx = w / 2;
+    int cy = h / 2;
+    int ox = max(-maxHalf, min(maxHalf, g_set.offsetX / 2));
+    int oy = max(-maxHalf, min(maxHalf, g_set.offsetY / 2));
+    cx += ox;
+    cy += oy;
+
+    if (isPng) {
+        if (idx >= 0 && idx < (int)g_images.size() && g_images[idx] && g_images[idx]->GetLastStatus() == Ok) {
+            Bitmap* src = g_images[idx];
+            int sw = src->GetWidth(), sh = src->GetHeight();
+            float scale = min((float)(w - 24) / sw, (float)(h - 24) / sh);
+            float sizeScale = (float)previewSize / (float)max(1, max(sw, sh));
+            scale = min(scale, sizeScale);
+            int dw = max(1, (int)(sw * scale)), dh = max(1, (int)(sh * scale));
+            Rect dst(cx - dw / 2, cy - dh / 2, dw, dh);
+            g.DrawImage(src, dst);
+        }
+    }
+    else {
+        Settings s = g_set;
+        s.shape = (ShapeType)idx;
+        s.color = color;
+        s.size = previewSize;
+        s.thickness = thickness;
+        s.gap = gap;
+        s.opacity = opacity;
+        DrawShapeGeneric(g, s.shape, cx, cy, s);
+    }
+
+    BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+}
+
+
+LRESULT CALLBACK PreviewProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    switch (msg)
+    {
+    case WM_ERASEBKGND:
+        return TRUE;
+    case WM_PAINT:
+    {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hWnd, &ps);
+        PaintPreviewControl(
+            hWnd,
+            hdc,
+            (g_set.mode == Mode::PNG),
+            (g_set.mode == Mode::PNG) ? g_set.pngIndex : (int)g_set.shape,
+            g_set.color,
+            g_set.size,
+            g_set.thickness,
+            g_set.gap,
+            g_set.opacity
+        );
+        EndPaint(hWnd, &ps);
+        return 0;
+    }
+    }
+    return CallWindowProcW(g_PreviewOrigProc, hWnd, msg, wParam, lParam);
+}
+
+// ---------- Tray menu (fast crosshair selection) ----------
+static void ShowTrayMenu(HWND hwnd)
+{
+    POINT pt;
+    GetCursorPos(&pt);
+
+    HMENU hMenu = CreatePopupMenu();
+    HMENU hSub = CreatePopupMenu();
+    if (g_set.mode == Mode::PNG) {
+        for (int i = 0; i < (int)g_imageNames.size(); ++i)
+        {
+            UINT flags = MF_STRING;
+            if (i == g_set.pngIndex) flags |= MF_CHECKED;
+            InsertMenuW(hSub, -1, flags, TRAY_ID_BASE + i, g_imageNames[i].c_str());
+        }
+    }
+    else {
+        for (int i = 0; i < (int)g_shapeNames.size(); ++i)
+        {
+            UINT flags = MF_STRING;
+            if (i == (int)g_set.shape) flags |= MF_CHECKED;
+            InsertMenuW(hSub, -1, flags, TRAY_ID_BASE + 100 + i, g_shapeNames[i].c_str());
+        }
+    }
+    InsertMenuW(hMenu, -1, MF_POPUP, (UINT_PTR)hSub, L"Crosshair");
+    InsertMenuW(hMenu, -1, MF_SEPARATOR, 0, NULL);
+    InsertMenuW(hMenu, -1, MF_BYPOSITION | MF_STRING, TRAY_SHOW_HIDE,
+        g_visible ? L"Hide Overlay" : L"Show Overlay");
+    InsertMenuW(hMenu, -1, MF_STRING, TRAY_SETTINGS, L"Settings");
+    InsertMenuW(hMenu, -1, MF_STRING, TRAY_EXIT, L"Exit");
+
+    SetForegroundWindow(hwnd);
+    int cmd = TrackPopupMenu(hMenu, TPM_RIGHTBUTTON | TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, NULL);
+
+    DestroyMenu(hSub);
+    DestroyMenu(hMenu);
+
+    if (cmd >= TRAY_ID_BASE && cmd < TRAY_ID_BASE + (int)g_imageNames.size())
+    {
+        g_set.mode = Mode::PNG;
+        g_set.pngIndex = cmd - TRAY_ID_BASE;
+        PersistSettingsIfAllowed();
+        RenderOverlay();
+    }
+    else if (cmd >= TRAY_ID_BASE + 100 && cmd < TRAY_ID_BASE + 100 + (int)g_shapeNames.size())
+    {
+        g_set.mode = Mode::SHAPE;
+        g_set.shape = (ShapeType)(cmd - TRAY_ID_BASE - 100);
+        PersistSettingsIfAllowed();
+        RenderOverlay();
+    }
+    else if (cmd == TRAY_SHOW_HIDE)
+    {
+        g_visible = !g_visible;
+        ShowWindow(g_hOverlay, g_visible ? SW_SHOW : SW_HIDE);
+    }
+    else if (cmd == TRAY_SETTINGS)
+    {       
+        DialogBoxParamW(
+            g_hInst,
+            MAKEINTRESOURCEW(IDD_SETTINGS),
+            NULL,   
+            SettingsDlgProc,
+            0
+        );
+
+        RenderOverlay();
+    }
+    else if (cmd == TRAY_EXIT)
+    {
+        PostQuitMessage(0);
+    }
+}
+
+
+// ---------- Overlay WndProc ----------
+LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    switch (msg)
+    {
+    case WM_CREATE:
+        LoadSettingsFromConfig();
+        LoadAllImages();
+        ApplyWindowStyles();
+        RenderOverlay();
+        SetTimer(hwnd, 1001, 250, NULL); // follow
+        return 0;
+
+    case WM_HOTKEY:
+        if (wParam == HK_TOGGLE) {
+            g_visible = !g_visible;
+            ShowWindow(hwnd, g_visible ? SW_SHOW : SW_HIDE);
+            if (g_visible) RenderOverlay();
+        }
+        else if (wParam == HK_CYCLE) {
+            CycleCrosshairStyle();
+        }
+        return 0;
+
+    case WM_LBUTTONDOWN:
+        if (g_set.editMode) {
+            SetCapture(hwnd);
+            g_draggingOverlay = true;
+            GetCursorPos(&g_dragStartPt);
+            g_dragStartOffX = g_set.offsetX;
+            g_dragStartOffY = g_set.offsetY;
+        }
+        return 0;
+
+    case WM_MOUSEMOVE:
+        if (g_draggingOverlay && (wParam & MK_LBUTTON)) {
+            POINT p;
+            GetCursorPos(&p);
+            g_set.offsetX = g_dragStartOffX + (p.x - g_dragStartPt.x);
+            g_set.offsetY = g_dragStartOffY + (p.y - g_dragStartPt.y);
+            RenderOverlay();
+        }
+        return 0;
+
+    case WM_LBUTTONUP:
+        if (g_draggingOverlay) {
+            ReleaseCapture();
+            g_draggingOverlay = false;
+            PersistSettingsIfAllowed();
+        }
+        return 0;
+
+    case WM_CAPTURECHANGED:
+        g_draggingOverlay = false;
+        return 0;
+
+    case WM_USER + 201: // RMB down
+        if (g_set.rmbHideDelay > 0) {
+            SetTimer(hwnd, 2001, g_set.rmbHideDelay, NULL);
+        }
+        else {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+        return 0;
+
+    case WM_USER + 202: // RMB up
+        KillTimer(hwnd, 2001);
+        ShowWindow(hwnd, SW_SHOW);
+        RenderOverlay();
+        return 0;
+
+    case WM_TIMER:
+        if (wParam == 2001) {
+            ShowWindow(hwnd, SW_HIDE);
+            KillTimer(hwnd, 2001);
+        }
+        else if (wParam == 1001 && g_set.followMonitor) {            
+            HWND fg = GetForegroundWindow();
+            HMONITOR mon = MonitorFromWindow(fg ? fg : GetDesktopWindow(), MONITOR_DEFAULTTOPRIMARY);
+            MONITORINFO mi{ sizeof(mi) };
+            if (GetMonitorInfoW(mon, &mi)) {
+                SetWindowPos(hwnd, HWND_TOPMOST,
+                    mi.rcMonitor.left, mi.rcMonitor.top,
+                    mi.rcMonitor.right - mi.rcMonitor.left,
+                    mi.rcMonitor.bottom - mi.rcMonitor.top,
+                    SWP_NOACTIVATE);
+            }
+            RenderOverlay();
+        }
+        else if (wParam == 3003) {
+            KillTimer(hwnd, 3003);
+            DialogBoxParamW(g_hInst, MAKEINTRESOURCEW(IDD_SETTINGS), NULL, SettingsDlgProc, 0);
+            RenderOverlay();
+        }
+        else if (wParam == 3004) {
+            KillTimer(hwnd, 3004);
+            COLORREF c = g_set.color;
+            PickColorModern(hwnd, &c);
+        }
+        return 0;
+
+    case WM_APP + 1:
+        if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU)
+            ShowTrayMenu(hwnd);
+        if (lParam == WM_LBUTTONDBLCLK) {
+            DialogBoxParamW(
+                g_hInst,
+                MAKEINTRESOURCEW(IDD_SETTINGS),
+                NULL,
+                SettingsDlgProc,
+                0
+            );
+            RenderOverlay();
+        }
+        return 0;
+    case WM_DESTROY:
+    {
+        UnregisterOverlayHotkeys();
+        if (g_hHotkeyHost) {
+            DestroyWindow(g_hHotkeyHost);
+            g_hHotkeyHost = NULL;
+        }
+        NOTIFYICONDATAW nid; ZeroMemory(&nid, sizeof(nid)); nid.cbSize = sizeof(nid); nid.hWnd = hwnd; nid.uID = 1000;
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+        if (g_mouseHook) { UnhookWindowsHookEx(g_mouseHook); g_mouseHook = NULL; }
+        PostQuitMessage(0);
+        return 0;
+    }
+    default: return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+}
+
+// ---------- WinMain ----------
+int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int)
+{
+    InitDarkMode();
+
+    g_hInst = hInstance;
+    LoadBundledFonts();
+    GdiplusStartupInput gi; GdiplusStartup(&g_gdiToken, &gi, NULL);
+
+    // register common controls (for listview)
+    INITCOMMONCONTROLSEX icx; ZeroMemory(&icx, sizeof(icx)); icx.dwSize = sizeof(icx); icx.dwICC = ICC_WIN95_CLASSES | ICC_TAB_CLASSES | ICC_BAR_CLASSES; InitCommonControlsEx(&icx);
+
+    // register window class
+    WNDCLASSEXW wc; ZeroMemory(&wc, sizeof(wc)); wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = OverlayWndProc;
+    wc.hInstance = hInstance;
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APP_ICON));
+    wc.lpszClassName = L"CrosshairOverlayClass";
+    RegisterClassExW(&wc);
+
+    int sx = GetSystemMetrics(SM_CXSCREEN), sy = GetSystemMetrics(SM_CYSCREEN);
+    g_hOverlay = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE, wc.lpszClassName, L"CrosshairOverlay", WS_POPUP, 0, 0, sx, sy, NULL, NULL, hInstance, NULL);
+
+    CreateHotkeyHost(hInstance);
+
+    // tray icon
+    NOTIFYICONDATAW nid; ZeroMemory(&nid, sizeof(nid)); nid.cbSize = sizeof(nid);
+    nid.hWnd = g_hOverlay; nid.uID = 1000; nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE; nid.uCallbackMessage = WM_APP + 1;
+    nid.hIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APP_ICON)); StringCchCopyW(nid.szTip, ARRAYSIZE(nid.szTip), L"Crosshair Overlay");
+    Shell_NotifyIconW(NIM_ADD, &nid);
+
+    // mouse hook
+    g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, LowLevelMouseProc, GetModuleHandleW(NULL), 0);
+
+    // load settings
+    LoadSettingsFromConfig();
+    LoadAllImages();
+    ApplyWindowStyles();
+    RegisterOverlayHotkeys();
+    if (!g_set.showOnStart) ShowWindow(g_hOverlay, SW_HIDE); else ShowWindow(g_hOverlay, SW_SHOW);
+
+    if (wcsstr(GetCommandLineW(), L"--ui-check"))
+        SetTimer(g_hOverlay, 3003, 400, NULL);
+    if (wcsstr(GetCommandLineW(), L"--color-check"))
+        SetTimer(g_hOverlay, 3004, 400, NULL);
+
+    MSG msg; while (GetMessageW(&msg, NULL, 0, 0)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+
+    // cleanup
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+    if (g_mouseHook) UnhookWindowsHookEx(g_mouseHook);
+    for (Bitmap* b : g_images) if (b) delete b;
+    GdiplusShutdown(g_gdiToken);
+    return 0;
+}
