@@ -1,0 +1,54 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Build Release x64
+        run: |
+          msbuild CrosshairOverlay.sln `
+            /m `
+            /p:Configuration=Release `
+            /p:Platform=x64 `
+            /p:PlatformToolset=v145
+
+      - name: Package zip
+        shell: pwsh
+        run: |
+          $out = "dist"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item "x64/Release/CrosshairOverlay.exe" "$out/CrosshairOverlay.exe"
+          Compress-Archive -Path "$out/CrosshairOverlay.exe" `
+            -DestinationPath "CrosshairARTJ-windows-x64.zip" -Force
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: CrosshairARTJ-windows-x64.zip
+          generate_release_notes: true
+          body: |
+            ## CrosshairARTJ ${{ github.ref_name }}
+
+            Customizable crosshair overlay for Windows.
+
+            ### Download
+            - **CrosshairARTJ-windows-x64.zip** — unpack and run `CrosshairOverlay.exe`
+
+            ### Notes
+            - No installer, no admin required for normal use
+            - Settings are saved next to the exe (`config.ini`, `profiles.ini`)
+            - Default toggle hotkey: **Ctrl+Shift+H** (configurable in the app)
