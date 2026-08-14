@@ -12,6 +12,7 @@
 #include <fstream>
 #include <map>
 #include <cmath>
+#include <algorithm>
 #include <uxtheme.h>
 #pragma comment(lib, "uxtheme.lib")
 #pragma comment(lib, "Comctl32.lib")
@@ -80,6 +81,40 @@ static bool g_snapThemeDark = true;
 
 // Must match resources.rc: nav column width AND content host left edge
 static const int kSidebarDlgU = 156;
+
+// Design pixels at 96 DPI → runtime via Ui() (DPI × auto/fit scale).
+static int g_uiDpi = 96;
+static int g_uiFit1000 = 1000;          // logical UI scale (fonts / Ui())
+static int g_uiAppliedFit1000 = 1000;   // scale currently applied from design rects
+static int g_uiDesignOuterW = 0;        // outer size at fit 1.0 (template × DPI)
+static int g_uiDesignOuterH = 0;
+static int g_uiDesignClientW = 0;       // client size at fit 1.0
+static int g_uiDesignClientH = 0;
+static bool g_uiScaling = false;
+static bool g_uiFillMode = false;
+static int g_uiFillSideW = 0;
+
+struct UiDesignRect {
+    HWND hwnd = nullptr;
+    HWND parent = nullptr;
+    int x = 0, y = 0, w = 0, h = 0; // parent-client coords at fit 1.0
+};
+static std::vector<UiDesignRect> g_uiDesignRects;
+
+static int Ui(int designPx);
+static void InitSettingsUiScale(HWND dlg);
+static void ScaleDialogToCurrentUiFit(HWND dlg);
+static void ResetUiFitScale();
+static void ScaleChildrenRecursive(HWND parent, float s);
+static void CaptureDesignSubtree(HWND parent, bool positionsAreDesign);
+static void ForgetDesignSubtree(HWND root);
+static void ApplyDesignLayout(int fit1000, bool noRedraw = false);
+static void RefreshSettingsUiAfterScale(HWND dlg);
+static void FitSettingsToClient(HWND dlg);
+static void FinalizeSettingsScaleFonts(HWND dlg);
+static void ApplyAdaptiveSettingsLayout(HWND dlg);
+static const UiDesignRect* FindDesignRect(HWND hwnd);
+static void StretchTabChildrenToWidth(HWND tab, int fit, int designTabW, int tabW);
 
 enum class Mode { PNG, SHAPE };
 enum class ShapeType { DOT = 0, CROSS = 1, CIRCLE = 2, RING = 3, SMALL_CROSS = 4, TSHAPE = 5 };
@@ -196,6 +231,8 @@ static void LayoutSquarePresets(HWND hDlg);
 static void LayoutOffsetEdits(HWND hDlg);
 static void StyleSectionLabels(HWND hDlg);
 static void UpdateColorRailVisibility(HWND settings);
+static void ApplyScaledComboMetrics(HWND hDlg);
+static void PositionTabPage(HWND parent, HWND page);
 static void DrawOwnerButton(DRAWITEMSTRUCT* dis);
 static void DrawOwnerCombo(DRAWITEMSTRUCT* dis);
 static bool TryRegisterHotkey(HWND hwnd, int id, UINT mod, UINT vk);
@@ -379,7 +416,7 @@ static void SuppressComboChromeChrome(HWND hCombo)
         MoveWindow(child, 0, 0, 0, 0, FALSE);
         return TRUE;
     }, 0);
-    ApplyWindowRoundRgn(hCombo, 12);
+    ApplyWindowRoundRgn(hCombo, Ui(12));
     SetWindowPos(hCombo, NULL, 0, 0, 0, 0,
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 }
@@ -409,7 +446,7 @@ static LRESULT CALLBACK ComboChromeProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         DeleteObject(erase);
 
         // Single continuous rounded body — chevron lives inside (also while list is open)
-        FillRoundRectCrisp(hdc, rc, 12, kColSurface2, kColSurface2);
+        FillRoundRectCrisp(hdc, rc, Ui(12), kColSurface2, kColSurface2);
 
         wchar_t text[256] = {};
         int sel = (int)SendMessageW(hwnd, CB_GETCURSEL, 0, 0);
@@ -422,24 +459,24 @@ static LRESULT CALLBACK ComboChromeProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         SetTextColor(hdc, IsWindowEnabled(hwnd) ? kColText : kColMuted);
         HFONT oldF = (HFONT)SelectObject(hdc, g_fontUi ? g_fontUi : GetStockObject(DEFAULT_GUI_FONT));
         RECT tr = rc;
-        tr.left += 12;
-        tr.right -= 28;
+        tr.left += Ui(12);
+        tr.right -= Ui(28);
         DrawTextW(hdc, text, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         SelectObject(hdc, oldF);
 
-        const int cx = rc.right - 14;
+        const int cx = rc.right - Ui(14);
         const int cy = (rc.top + rc.bottom) / 2;
-        HPEN ap = CreatePen(PS_SOLID, 2, kColMuted);
+        HPEN ap = CreatePen(PS_SOLID, max(1, Ui(2)), kColMuted);
         HGDIOBJ oap = SelectObject(hdc, ap);
         if (dropped) {
-            MoveToEx(hdc, cx - 4, cy + 2, NULL);
-            LineTo(hdc, cx, cy - 2);
-            LineTo(hdc, cx + 4, cy + 2);
+            MoveToEx(hdc, cx - Ui(4), cy + Ui(2), NULL);
+            LineTo(hdc, cx, cy - Ui(2));
+            LineTo(hdc, cx + Ui(4), cy + Ui(2));
         }
         else {
-            MoveToEx(hdc, cx - 4, cy - 2, NULL);
-            LineTo(hdc, cx, cy + 2);
-            LineTo(hdc, cx + 4, cy - 2);
+            MoveToEx(hdc, cx - Ui(4), cy - Ui(2), NULL);
+            LineTo(hdc, cx, cy + Ui(2));
+            LineTo(hdc, cx + Ui(4), cy - Ui(2));
         }
         SelectObject(hdc, oap);
         DeleteObject(ap);
@@ -645,6 +682,549 @@ static void RefreshOpenUiChrome()
         RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
+static int Ui(int designPx)
+{
+    return MulDiv(designPx, MulDiv(g_uiDpi, g_uiFit1000, 1000), 96);
+}
+
+static int GetWindowDpiSafe(HWND hwnd)
+{
+    using Fn = UINT(WINAPI*)(HWND);
+    static Fn pGetDpiForWindow = nullptr;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        HMODULE u = GetModuleHandleW(L"user32.dll");
+        if (u) pGetDpiForWindow = (Fn)GetProcAddress(u, "GetDpiForWindow");
+    }
+    if (hwnd && pGetDpiForWindow) {
+        UINT d = pGetDpiForWindow(hwnd);
+        if (d) return (int)d;
+    }
+    HDC hdc = GetDC(hwnd);
+    int dpi = hdc ? GetDeviceCaps(hdc, LOGPIXELSY) : 96;
+    if (hdc) ReleaseDC(hwnd, hdc);
+    return dpi > 0 ? dpi : 96;
+}
+
+static void ReleaseUiFonts()
+{
+    if (g_fontUi) { DeleteObject(g_fontUi); g_fontUi = NULL; }
+    if (g_fontUiBold) { DeleteObject(g_fontUiBold); g_fontUiBold = NULL; }
+    if (g_fontUiSmall) { DeleteObject(g_fontUiSmall); g_fontUiSmall = NULL; }
+    if (g_fontHeading) { DeleteObject(g_fontHeading); g_fontHeading = NULL; }
+}
+
+static void ScaleChildrenRecursive(HWND parent, float s)
+{
+    if (!parent || fabsf(s - 1.f) < 0.01f) return;
+    std::vector<HWND> children;
+    for (HWND c = GetWindow(parent, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT))
+        children.push_back(c);
+    for (HWND child : children) {
+        wchar_t cls[64] = {};
+        GetClassNameW(child, cls, 64);
+        // Never touch ComboBox internals — scaling them breaks the field chrome
+        if (_wcsicmp(cls, L"ComboBox") != 0)
+            ScaleChildrenRecursive(child, s);
+        RECT r{};
+        GetWindowRect(child, &r);
+        MapWindowPoints(nullptr, parent, (LPPOINT)&r, 2);
+        const int x = (int)lroundf(r.left * s);
+        const int y = (int)lroundf(r.top * s);
+        const int w = max(1, (int)lroundf((r.right - r.left) * s));
+        const int h = max(1, (int)lroundf((r.bottom - r.top) * s));
+        SetWindowPos(child, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+static bool UiSkipLayoutHwnd(HWND hwnd)
+{
+    if (!hwnd) return true;
+    HWND parent = GetParent(hwnd);
+    if (!parent) return false;
+    wchar_t pc[64] = {};
+    GetClassNameW(parent, pc, 64);
+    // ComboBox / ComboBoxEx own edit+button children — leave them alone
+    if (_wcsicmp(pc, L"ComboBox") == 0 || _wcsicmp(pc, L"ComboBoxEx32") == 0)
+        return true;
+    return false;
+}
+
+static void UpsertDesignRect(HWND hwnd, HWND parent, int x, int y, int w, int h)
+{
+    for (auto& e : g_uiDesignRects) {
+        if (e.hwnd == hwnd) {
+            e.parent = parent;
+            e.x = x; e.y = y; e.w = w; e.h = h;
+            return;
+        }
+    }
+    g_uiDesignRects.push_back({ hwnd, parent, x, y, w, h });
+}
+
+static void CaptureDesignSubtree(HWND parent, bool positionsAreDesign)
+{
+    if (!parent) return;
+    const int inv = positionsAreDesign ? 1000 : max(1, g_uiAppliedFit1000);
+    for (HWND c = GetWindow(parent, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT)) {
+        if (UiSkipLayoutHwnd(c)) continue;
+        RECT r{};
+        GetWindowRect(c, &r);
+        MapWindowPoints(nullptr, parent, (LPPOINT)&r, 2);
+        const int x = MulDiv(r.left, 1000, inv);
+        const int y = MulDiv(r.top, 1000, inv);
+        const int w = MulDiv(max(1, r.right - r.left), 1000, inv);
+        const int h = MulDiv(max(1, r.bottom - r.top), 1000, inv);
+        UpsertDesignRect(c, parent, x, y, w, h);
+
+        wchar_t cls[64] = {};
+        GetClassNameW(c, cls, 64);
+        if (_wcsicmp(cls, L"ComboBox") == 0 || _wcsicmp(cls, L"ComboBoxEx32") == 0)
+            continue;
+        CaptureDesignSubtree(c, positionsAreDesign);
+    }
+}
+
+static void ForgetDesignSubtree(HWND root)
+{
+    if (!root) return;
+    std::vector<HWND> kill;
+    kill.push_back(root);
+    if (IsWindow(root)) {
+        for (size_t i = 0; i < kill.size(); ++i) {
+            for (HWND c = GetWindow(kill[i], GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT))
+                kill.push_back(c);
+        }
+    }
+    g_uiDesignRects.erase(
+        std::remove_if(g_uiDesignRects.begin(), g_uiDesignRects.end(),
+            [&](const UiDesignRect& e) {
+                for (HWND k : kill) if (e.hwnd == k) return true;
+                return !e.hwnd || !IsWindow(e.hwnd);
+            }),
+        g_uiDesignRects.end());
+}
+
+// Always layout from design×scale — no cumulative relative rescale drift.
+static void ApplyDesignLayout(int fit1000, bool noRedraw)
+{
+    if (fit1000 < 550) fit1000 = 550;
+    if (fit1000 > 2000) fit1000 = 2000;
+    g_uiFit1000 = fit1000;
+    g_uiAppliedFit1000 = fit1000;
+    if (g_uiDesignRects.empty()) return;
+
+    g_uiScaling = true;
+    const UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | (noRedraw ? SWP_NOREDRAW : 0);
+    HDWP hdwp = BeginDeferWindowPos((int)g_uiDesignRects.size());
+    if (hdwp) {
+        for (const auto& e : g_uiDesignRects) {
+            if (!e.hwnd || !e.parent || !IsWindow(e.hwnd) || !IsWindow(e.parent))
+                continue;
+            HDWP next = DeferWindowPos(hdwp, e.hwnd, nullptr,
+                MulDiv(e.x, fit1000, 1000),
+                MulDiv(e.y, fit1000, 1000),
+                max(1, MulDiv(e.w, fit1000, 1000)),
+                max(1, MulDiv(e.h, fit1000, 1000)),
+                flags);
+            if (next) hdwp = next;
+        }
+        EndDeferWindowPos(hdwp);
+    }
+    else {
+        for (const auto& e : g_uiDesignRects) {
+            if (!e.hwnd || !e.parent || !IsWindow(e.hwnd) || !IsWindow(e.parent))
+                continue;
+            SetWindowPos(e.hwnd, nullptr,
+                MulDiv(e.x, fit1000, 1000),
+                MulDiv(e.y, fit1000, 1000),
+                max(1, MulDiv(e.w, fit1000, 1000)),
+                max(1, MulDiv(e.h, fit1000, 1000)),
+                flags);
+        }
+    }
+    g_uiScaling = false;
+}
+
+static void GetMonitorWorkArea(HWND hwnd, RECT* out)
+{
+    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = { sizeof(mi) };
+    if (mon && GetMonitorInfoW(mon, &mi))
+        *out = mi.rcWork;
+    else
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, out, 0);
+}
+
+static void CenterWindowOnWorkArea(HWND dlg)
+{
+    RECT wa{}, rc{};
+    GetMonitorWorkArea(dlg, &wa);
+    GetWindowRect(dlg, &rc);
+    const int ww = rc.right - rc.left;
+    const int hh = rc.bottom - rc.top;
+    const int x = wa.left + (wa.right - wa.left - ww) / 2;
+    const int y = wa.top + (wa.bottom - wa.top - hh) / 2;
+    SetWindowPos(dlg, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+}
+
+static void EnableSettingsChromeButtons(HWND dlg)
+{
+    if (!dlg) return;
+    LONG style = GetWindowLongW(dlg, GWL_STYLE);
+    style &= ~WS_THICKFRAME;          // not user-resizable
+    style |= WS_MAXIMIZEBOX | WS_SYSMENU | WS_CAPTION;
+    SetWindowLongW(dlg, GWL_STYLE, style);
+    SetWindowPos(dlg, nullptr, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+
+static void RefreshSettingsUiAfterScale(HWND dlg)
+{
+    if (!dlg) return;
+    ThemeControlTree(dlg);
+    if (g_fontUiSmall) {
+        SendDlgItemMessageW(dlg, IDC_PREVIEW_TITLE, WM_SETFONT, (WPARAM)g_fontUiSmall, TRUE);
+        SendDlgItemMessageW(dlg, IDC_FOOTER_HINT, WM_SETFONT, (WPARAM)g_fontUiSmall, TRUE);
+        SendDlgItemMessageW(dlg, IDC_OUTLINE_COLOR_LBL, WM_SETFONT, (WPARAM)g_fontUiSmall, TRUE);
+    }
+    if (g_fontUiBold)
+        SendDlgItemMessageW(dlg, IDC_COLOR_TITLE, WM_SETFONT, (WPARAM)g_fontUiBold, TRUE);
+
+    if (HWND prev = GetDlgItem(dlg, IDC_PREVIEW))
+        ShowWindow(prev, SW_SHOW);
+    if (HWND pt = GetDlgItem(dlg, IDC_PREVIEW_TITLE))
+        ShowWindow(pt, SW_SHOW);
+
+    if (g_hCurrentTab) {
+        // Keep adaptive placement — do NOT PositionTabPage (it fights fill layout)
+        HWND host = GetDlgItem(dlg, IDC_CONTENT_HOST);
+        if (host) {
+            RECT hr{};
+            GetWindowRect(host, &hr);
+            MapWindowPoints(nullptr, dlg, (LPPOINT)&hr, 2);
+            SetWindowPos(g_hCurrentTab, HWND_TOP,
+                hr.left, hr.top, max(1, hr.right - hr.left), max(1, hr.bottom - hr.top),
+                SWP_NOACTIVATE);
+            const UiDesignRect* hostDr = FindDesignRect(host);
+            const int designW = hostDr ? hostDr->w : 380;
+            StretchTabChildrenToWidth(g_hCurrentTab, g_uiFit1000, designW, max(1, hr.right - hr.left));
+        }
+        ApplyScaledComboMetrics(g_hCurrentTab);
+        LayoutOffsetEdits(g_hCurrentTab);
+        StyleSectionLabels(g_hCurrentTab);
+        ThemeControlTree(g_hCurrentTab);
+    }
+    LayoutSquarePresets(dlg);
+    UpdateColorRailVisibility(dlg);
+    RedrawWindow(dlg, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN);
+}
+
+static void ApplySettingsContentScale(HWND dlg, int newFit1000, bool resizeShell)
+{
+    if (!dlg) return;
+    if (newFit1000 < 550) newFit1000 = 550;
+    if (newFit1000 > 2000) newFit1000 = 2000;
+
+    ApplyDesignLayout(newFit1000, false);
+
+    if (resizeShell && g_uiDesignOuterW > 0 && g_uiDesignOuterH > 0) {
+        g_uiScaling = true;
+        SetWindowPos(dlg, nullptr, 0, 0,
+            MulDiv(g_uiDesignOuterW, newFit1000, 1000),
+            MulDiv(g_uiDesignOuterH, newFit1000, 1000),
+            SWP_NOMOVE | SWP_NOZORDER);
+        g_uiScaling = false;
+    }
+}
+
+static const UiDesignRect* FindDesignRect(HWND hwnd)
+{
+    for (const auto& e : g_uiDesignRects) {
+        if (e.hwnd == hwnd) return &e;
+    }
+    return nullptr;
+}
+
+static bool SettingsFillMode(HWND dlg)
+{
+    if (!dlg) return false;
+    if (IsZoomed(dlg)) return true;
+    RECT wa{}, crc{};
+    GetMonitorWorkArea(dlg, &wa);
+    GetClientRect(dlg, &crc);
+    const int ww = max(1, wa.right - wa.left);
+    const int wh = max(1, wa.bottom - wa.top);
+    const int cw = max(1, crc.right - crc.left);
+    const int ch = max(1, crc.bottom - crc.top);
+    // Popup maximize sometimes won't set ZOOMED — treat near-fullscreen client as fill
+    return (cw >= MulDiv(ww, 82, 100) && ch >= MulDiv(wh, 75, 100));
+}
+
+static void PlaceHwnd(HWND hwnd, int x, int y, int w, int h)
+{
+    if (!hwnd || !IsWindow(hwnd)) return;
+    SetWindowPos(hwnd, nullptr, x, y, max(1, w), max(1, h), SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static void StretchTabChildrenToWidth(HWND tab, int fit, int designTabW, int tabW)
+{
+    if (!tab) return;
+    const int scaledTabW = max(1, MulDiv(designTabW, fit, 1000));
+    const int margin = MulDiv(16, fit, 1000);
+    const int oldInner = max(1, scaledTabW - 2 * margin);
+    const int newInner = max(1, tabW - 2 * margin);
+    for (const auto& e : g_uiDesignRects) {
+        if (!e.hwnd || e.parent != tab) continue;
+        int x = MulDiv(e.x, fit, 1000);
+        int y = MulDiv(e.y, fit, 1000);
+        int w = max(1, MulDiv(e.w, fit, 1000));
+        int h = max(1, MulDiv(e.h, fit, 1000));
+        if (newInner != oldInner) {
+            if (x >= margin)
+                x = margin + MulDiv(x - margin, newInner, oldInner);
+            if (e.w >= designTabW * 50 / 100)
+                w = max(1, MulDiv(e.w, newInner, max(1, designTabW - 32)));
+            else if (e.x >= designTabW / 2)
+                x = margin + MulDiv(MulDiv(e.x, fit, 1000) - margin, newInner, oldInner);
+        }
+        PlaceHwnd(e.hwnd, x, y, w, h);
+    }
+}
+
+// Windowed: uniform scale (centered if client is larger).
+// Fill/maximize: real 3-column layout — sidebar | expanding content | preview rail.
+static void ApplyAdaptiveSettingsLayout(HWND dlg)
+{
+    if (!dlg || g_uiDesignClientW <= 0 || g_uiDesignClientH <= 0) return;
+    if (g_uiDesignRects.empty()) return;
+
+    RECT crc{};
+    GetClientRect(dlg, &crc);
+    const int cw = max(1, crc.right - crc.left);
+    const int ch = max(1, crc.bottom - crc.top);
+    g_uiFillMode = SettingsFillMode(dlg);
+
+    HWND hHost = GetDlgItem(dlg, IDC_CONTENT_HOST);
+    HWND hPreview = GetDlgItem(dlg, IDC_PREVIEW);
+    HWND hPrevTitle = GetDlgItem(dlg, IDC_PREVIEW_TITLE);
+    HWND hFooter = GetDlgItem(dlg, IDC_FOOTER_HINT);
+    HWND hOk = GetDlgItem(dlg, IDOK);
+    HWND hCancel = GetDlgItem(dlg, IDCANCEL);
+    const UiDesignRect* hostDr = FindDesignRect(hHost);
+    const UiDesignRect* prevDr = FindDesignRect(hPreview);
+    const int hostDesignX = hostDr ? hostDr->x : 168;
+    const int hostDesignW = hostDr ? hostDr->w : 380;
+    const int hostDesignY = hostDr ? hostDr->y : 20;
+    const int hostDesignH = hostDr ? hostDr->h : 420;
+    const int prevDesignW = prevDr ? prevDr->w : 200;
+    const int prevDesignH = prevDr ? prevDr->h : 200;
+
+    g_uiScaling = true;
+
+    if (!g_uiFillMode) {
+        int fit = min(MulDiv(cw, 1000, g_uiDesignClientW), MulDiv(ch, 1000, g_uiDesignClientH));
+        if (fit < 550) fit = 550;
+        if (fit > 2000) fit = 2000;
+        g_uiFit1000 = fit;
+        g_uiAppliedFit1000 = fit;
+        g_uiFillSideW = MulDiv(hostDesignX, fit, 1000);
+        const int contentW = MulDiv(g_uiDesignClientW, fit, 1000);
+        const int contentH = MulDiv(g_uiDesignClientH, fit, 1000);
+        const int ox = max(0, (cw - contentW) / 2);
+        const int oy = max(0, (ch - contentH) / 2);
+        for (const auto& e : g_uiDesignRects) {
+            if (!e.hwnd || e.parent != dlg) continue;
+            PlaceHwnd(e.hwnd,
+                MulDiv(e.x, fit, 1000) + ox,
+                MulDiv(e.y, fit, 1000) + oy,
+                MulDiv(e.w, fit, 1000),
+                MulDiv(e.h, fit, 1000));
+        }
+        if (g_hCurrentTab) {
+            PlaceHwnd(g_hCurrentTab,
+                MulDiv(hostDesignX, fit, 1000) + ox,
+                MulDiv(hostDesignY, fit, 1000) + oy,
+                MulDiv(hostDesignW, fit, 1000),
+                MulDiv(hostDesignH, fit, 1000));
+            StretchTabChildrenToWidth(g_hCurrentTab, fit, hostDesignW, MulDiv(hostDesignW, fit, 1000));
+        }
+        g_uiScaling = false;
+        return;
+    }
+
+    // ---- FILL / MAXIMIZE: use the whole client ----
+    int fit = MulDiv(ch, 900, g_uiDesignClientH); // ~90% of height scale — readable
+    if (fit < 700) fit = 700;
+    if (fit > 1350) fit = 1350;
+    // Keep a usable content column on narrow-ish maximizes
+    int sideW = MulDiv(hostDesignX, fit, 1000);
+    int pad = MulDiv(20, fit, 1000);
+    int prevCol = MulDiv(prevDesignW + 40, fit, 1000);
+    if (prevCol < MulDiv(220, fit, 1000)) prevCol = MulDiv(220, fit, 1000);
+    if (prevCol > cw * 34 / 100) prevCol = max(MulDiv(200, fit, 1000), cw * 28 / 100);
+    int hostW = cw - sideW - prevCol - pad;
+    if (hostW < MulDiv(300, fit, 1000)) {
+        // Reduce preview column so content stays usable
+        prevCol = max(MulDiv(200, fit, 1000), cw - sideW - MulDiv(320, fit, 1000) - pad);
+        hostW = cw - sideW - prevCol - pad;
+    }
+    g_uiFit1000 = fit;
+    g_uiAppliedFit1000 = fit;
+    g_uiFillSideW = sideW;
+
+    const int top = pad;
+    const int bot = MulDiv(52, fit, 1000);
+    const int hostH = max(MulDiv(200, fit, 1000), ch - top - bot);
+    const int hostX = sideW;
+    const int hostY = top;
+    const int prevX = cw - prevCol + pad / 2;
+    const int prevInnerW = max(MulDiv(160, fit, 1000), prevCol - pad);
+    int prevSize = min(prevInnerW, MulDiv(prevDesignH, fit, 1000));
+    // Grow preview on tall screens, but keep room for color rail + buttons
+    const int prevMax = hostH * 55 / 100;
+    if (prevSize < prevMax) prevSize = min(prevInnerW, prevMax);
+
+    // Sidebar nav — keep design-relative positions inside sidebar strip
+    const int navIds[] = { IDC_NAV_APPEARANCE, IDC_NAV_BEHAVIOR, IDC_NAV_PROFILES };
+    for (int id : navIds) {
+        HWND h = GetDlgItem(dlg, id);
+        const UiDesignRect* dr = FindDesignRect(h);
+        if (!dr) continue;
+        PlaceHwnd(h,
+            MulDiv(dr->x, fit, 1000),
+            MulDiv(dr->y, fit, 1000),
+            min(sideW - MulDiv(24, fit, 1000), MulDiv(dr->w, fit, 1000)),
+            MulDiv(dr->h, fit, 1000));
+    }
+
+    // Content host + tab
+    PlaceHwnd(hHost, hostX, hostY, hostW, hostH);
+    if (g_hCurrentTab) {
+        PlaceHwnd(g_hCurrentTab, hostX, hostY, hostW, hostH);
+        StretchTabChildrenToWidth(g_hCurrentTab, fit, hostDesignW, hostW);
+    }
+
+    // Preview column
+    PlaceHwnd(hPrevTitle, prevX, hostY, prevInnerW, MulDiv(16, fit, 1000));
+    PlaceHwnd(hPreview, prevX, hostY + MulDiv(22, fit, 1000), prevSize, prevSize);
+
+    // Footer under content card
+    PlaceHwnd(hFooter, hostX + MulDiv(10, fit, 1000), ch - bot + MulDiv(8, fit, 1000),
+        max(1, hostW - MulDiv(20, fit, 1000)), MulDiv(16, fit, 1000));
+
+    // Save / Cancel — bottom-right of the window
+    const int btnW = MulDiv(78, fit, 1000);
+    const int btnH = MulDiv(28, fit, 1000);
+    const int btnY = ch - bot + MulDiv(10, fit, 1000);
+    PlaceHwnd(hCancel, cw - pad - btnW, btnY, btnW, btnH);
+    PlaceHwnd(hOk, cw - pad - btnW * 2 - MulDiv(10, fit, 1000), btnY, btnW, btnH);
+
+    // Color / outline controls — LayoutColorRail will park them under preview
+    // Give them a temporary place in the preview column so they aren't left at (0,0)
+    const int colorIds[] = {
+        IDC_COLOR_TITLE, IDC_COLOR_BUTTON,
+        IDC_PRESET_COLOR0, IDC_PRESET_COLOR1, IDC_PRESET_COLOR2,
+        IDC_PRESET_COLOR3, IDC_PRESET_COLOR4, IDC_PRESET_COLOR5,
+        IDC_OUTLINE_COLOR_LBL, IDC_OUTLINE_COLOR
+    };
+    for (int id : colorIds) {
+        HWND h = GetDlgItem(dlg, id);
+        if (!h) continue;
+        PlaceHwnd(h, prevX, hostY + prevSize + MulDiv(30, fit, 1000), MulDiv(24, fit, 1000), MulDiv(24, fit, 1000));
+    }
+
+    g_uiScaling = false;
+}
+
+// Scale / reflow UI to the current client (windowed or maximized).
+static void FitSettingsToClient(HWND dlg)
+{
+    if (!dlg || g_uiDesignClientW <= 0 || g_uiDesignClientH <= 0) return;
+    ApplyAdaptiveSettingsLayout(dlg);
+    FinalizeSettingsScaleFonts(dlg);
+}
+
+static void FinalizeSettingsScaleFonts(HWND dlg)
+{
+    ReleaseUiFonts();
+    EnsureUiBrushes();
+    RefreshSettingsUiAfterScale(dlg);
+}
+
+// Auto-fit to monitor so the full layout (incl. preview) stays readable and on-screen.
+static void InitSettingsUiScale(HWND dlg)
+{
+    if (!dlg) return;
+    g_uiDpi = GetWindowDpiSafe(dlg);
+    g_uiDesignRects.clear();
+
+    EnableSettingsChromeButtons(dlg);
+
+    RECT rc{}, crc{};
+    GetWindowRect(dlg, &rc);
+    GetClientRect(dlg, &crc);
+    g_uiDesignOuterW = max(1, rc.right - rc.left);
+    g_uiDesignOuterH = max(1, rc.bottom - rc.top);
+    g_uiDesignClientW = max(1, crc.right - crc.left);
+    g_uiDesignClientH = max(1, crc.bottom - crc.top);
+    g_uiAppliedFit1000 = 1000;
+    g_uiFit1000 = 1000;
+
+    CaptureDesignSubtree(dlg, true);
+
+    RECT wa{};
+    GetMonitorWorkArea(dlg, &wa);
+    // Leave margin so nothing clips under taskbar / edges
+    const int maxW = MulDiv(max(1, wa.right - wa.left), 88, 100);
+    const int maxH = MulDiv(max(1, wa.bottom - wa.top), 88, 100);
+    float s = min((float)maxW / (float)g_uiDesignOuterW, (float)maxH / (float)g_uiDesignOuterH);
+    if (s > 1.f) s = 1.f;          // never upscale past design in windowed mode
+    if (s < 0.62f) s = 0.62f;      // keep text readable on small screens
+
+    const int fit = (int)lroundf(s * 1000.f);
+    ApplySettingsContentScale(dlg, fit, true);
+    FinalizeSettingsScaleFonts(dlg);
+    CenterWindowOnWorkArea(dlg);
+}
+
+// Modal children (color picker / hotkey) — one-shot scale to match settings UI.
+static void ScaleDialogToCurrentUiFit(HWND dlg)
+{
+    if (!dlg) return;
+    g_uiDpi = GetWindowDpiSafe(dlg);
+    ReleaseUiFonts();
+    EnsureUiBrushes();
+
+    const float s = g_uiFit1000 / 1000.f;
+    if (fabsf(s - 1.f) >= 0.01f) {
+        ScaleChildrenRecursive(dlg, s);
+        RECT rc{};
+        GetWindowRect(dlg, &rc);
+        SetWindowPos(dlg, nullptr, 0, 0,
+            max(1, (int)lroundf((rc.right - rc.left) * s)),
+            max(1, (int)lroundf((rc.bottom - rc.top) * s)),
+            SWP_NOMOVE | SWP_NOZORDER);
+    }
+    CenterWindowOnWorkArea(dlg);
+}
+
+static void ResetUiFitScale()
+{
+    g_uiFit1000 = 1000;
+    g_uiAppliedFit1000 = 1000;
+    g_uiDesignOuterW = 0;
+    g_uiDesignOuterH = 0;
+    g_uiDesignClientW = 0;
+    g_uiDesignClientH = 0;
+    g_uiScaling = false;
+    g_uiFillMode = false;
+    g_uiFillSideW = 0;
+    g_uiDesignRects.clear();
+    ReleaseUiFonts();
+}
+
 static void EnsureUiBrushes()
 {
     if (!g_brPanelDark)
@@ -666,24 +1246,27 @@ static void EnsureUiBrushes()
         }
         return hf;
     };
+    const int bodyPx = -max(8, Ui(13));
+    const int smallPx = -max(7, Ui(11));
+    const int headPx = -max(12, Ui(22));
     if (!g_fontUi) {
-        g_fontUi = makeFont(-13, 500, L"Inter");
-        if (!g_fontUi) g_fontUi = makeFont(-13, FW_NORMAL, L"Inter Medium");
-        if (!g_fontUi) g_fontUi = makeFont(-13, FW_NORMAL, L"Segoe UI");
+        g_fontUi = makeFont(bodyPx, 500, L"Inter");
+        if (!g_fontUi) g_fontUi = makeFont(bodyPx, FW_NORMAL, L"Inter Medium");
+        if (!g_fontUi) g_fontUi = makeFont(bodyPx, FW_NORMAL, L"Segoe UI");
     }
     if (!g_fontUiBold) {
-        g_fontUiBold = makeFont(-13, 600, L"Inter");
-        if (!g_fontUiBold) g_fontUiBold = makeFont(-13, FW_NORMAL, L"Inter SemiBold");
-        if (!g_fontUiBold) g_fontUiBold = makeFont(-13, FW_SEMIBOLD, L"Segoe UI Semibold");
+        g_fontUiBold = makeFont(bodyPx, 600, L"Inter");
+        if (!g_fontUiBold) g_fontUiBold = makeFont(bodyPx, FW_NORMAL, L"Inter SemiBold");
+        if (!g_fontUiBold) g_fontUiBold = makeFont(bodyPx, FW_SEMIBOLD, L"Segoe UI Semibold");
     }
     if (!g_fontUiSmall) {
-        g_fontUiSmall = makeFont(-11, 400, L"Inter");
-        if (!g_fontUiSmall) g_fontUiSmall = makeFont(-11, FW_NORMAL, L"Segoe UI");
+        g_fontUiSmall = makeFont(smallPx, 400, L"Inter");
+        if (!g_fontUiSmall) g_fontUiSmall = makeFont(smallPx, FW_NORMAL, L"Segoe UI");
     }
     if (!g_fontHeading) {
-        g_fontHeading = makeFont(-22, 600, L"Inter");
-        if (!g_fontHeading) g_fontHeading = makeFont(-22, FW_NORMAL, L"Inter SemiBold");
-        if (!g_fontHeading) g_fontHeading = makeFont(-22, FW_SEMIBOLD, L"Segoe UI Semibold");
+        g_fontHeading = makeFont(headPx, 600, L"Inter");
+        if (!g_fontHeading) g_fontHeading = makeFont(headPx, FW_NORMAL, L"Inter SemiBold");
+        if (!g_fontHeading) g_fontHeading = makeFont(headPx, FW_SEMIBOLD, L"Segoe UI Semibold");
     }
 }
 
@@ -698,10 +1281,19 @@ static void MapDlgU(HWND dlg, RECT* rc)
         rc->top = MulDiv(rc->top, HIWORD(GetDialogBaseUnits()), 8);
         rc->bottom = MulDiv(rc->bottom, HIWORD(GetDialogBaseUnits()), 8);
     }
+    // Apply work-area fit so DLU-mapped chrome stays aligned with scaled controls
+    if (g_uiFit1000 != 1000) {
+        rc->left = MulDiv(rc->left, g_uiFit1000, 1000);
+        rc->right = MulDiv(rc->right, g_uiFit1000, 1000);
+        rc->top = MulDiv(rc->top, g_uiFit1000, 1000);
+        rc->bottom = MulDiv(rc->bottom, g_uiFit1000, 1000);
+    }
 }
 
 static int SidebarWidthPx(HWND dlg)
 {
+    if (g_uiFillMode && g_uiFillSideW > 0)
+        return g_uiFillSideW;
     RECT u = { 0, 0, kSidebarDlgU, 1 };
     MapDlgU(dlg, &u);
     return u.right;
@@ -784,10 +1376,11 @@ static void PaintCustomSlider(HWND hwnd, SliderState& st)
     FillRect(mem, &rc, bg);
     DeleteObject(bg);
 
-    const int trackH = 5;
+    const int trackH = max(3, Ui(5));
     const int cy = (rc.top + rc.bottom) / 2;
-    RECT track = { rc.left + 10, cy - trackH / 2, rc.right - 10, cy + trackH / 2 };
-    FillRoundRectCrisp(mem, track, 3, kColTrack, kColTrack);
+    const int inset = Ui(10);
+    RECT track = { rc.left + inset, cy - trackH / 2, rc.right - inset, cy + trackH / 2 };
+    FillRoundRectCrisp(mem, track, max(2, Ui(3)), kColTrack, kColTrack);
 
     float t = 0.f;
     if (st.maxv > st.minv)
@@ -795,18 +1388,18 @@ static void PaintCustomSlider(HWND hwnd, SliderState& st)
     int fillR = track.left + (int)((track.right - track.left) * t + 0.5f);
     if (st.pos > st.minv) {
         RECT fill = track;
-        fill.right = max(fill.left + 6, fillR);
-        FillRoundRectCrisp(mem, fill, 3, kColTrackFill, kColTrackFill);
+        fill.right = max(fill.left + Ui(6), fillR);
+        FillRoundRectCrisp(mem, fill, max(2, Ui(3)), kColTrackFill, kColTrackFill);
     }
 
-    const int thumbR = (st.dragging || st.hover) ? 8 : 7;
+    const int thumbR = (st.dragging || st.hover) ? Ui(8) : Ui(7);
     int tx = track.left + (int)((track.right - track.left) * t + 0.5f);
     if (tx < track.left) tx = track.left;
     if (tx > track.right) tx = track.right;
 
     // Pure GDI ellipse — no GDI+ alloc per paint (keeps drag snappy)
     HBRUSH thumbBr = CreateSolidBrush(kColThumb);
-    HPEN ring = CreatePen(PS_SOLID, 2, kColAccent);
+    HPEN ring = CreatePen(PS_SOLID, max(1, Ui(2)), kColAccent);
     HGDIOBJ oldBr = SelectObject(mem, thumbBr);
     HGDIOBJ oldPen = SelectObject(mem, ring);
     Ellipse(mem, tx - thumbR, cy - thumbR, tx + thumbR, cy + thumbR);
@@ -825,7 +1418,7 @@ static void PaintCustomSlider(HWND hwnd, SliderState& st)
 static int SliderPosFromX(HWND hwnd, SliderState& st, int x)
 {
     RECT rc; GetClientRect(hwnd, &rc);
-    int left = rc.left + 10, right = rc.right - 10;
+    int left = rc.left + Ui(10), right = rc.right - Ui(10);
     float t = (float)(x - left) / (float)max(1, right - left);
     if (t < 0.f) t = 0.f;
     if (t > 1.f) t = 1.f;
@@ -1123,17 +1716,17 @@ static void LayoutColorRail(HWND settings)
     GetWindowRect(prev, &pr);
     MapWindowPoints(NULL, settings, (LPPOINT)&pr, 2);
 
-    const int padX = 16;
-    const int padTop = 14;
-    const int padBot = 16;
-    const int sw = 24;
-    const int gap = 8;
+    const int padX = Ui(16);
+    const int padTop = Ui(14);
+    const int padBot = Ui(16);
+    const int sw = Ui(24);
+    const int gap = Ui(8);
     const bool shapeMode = (g_set.mode == Mode::SHAPE);
     const bool outlineOn = g_set.outlineEnabled;
 
     const int cardL = pr.left;
     const int cardR = pr.right;
-    const int cardT = pr.bottom + 14;
+    const int cardT = pr.bottom + Ui(14);
     const int x0 = cardL + padX;
     int y = cardT + padTop;
     int contentBottom = y;
@@ -1145,13 +1738,13 @@ static void LayoutColorRail(HWND settings)
         contentBottom = max(contentBottom, yy + h);
     };
 
-    place(IDC_COLOR_TITLE, x0, y, cardR - cardL - 2 * padX, 18);
-    y += 22;
+    place(IDC_COLOR_TITLE, x0, y, cardR - cardL - 2 * padX, Ui(18));
+    y += Ui(22);
 
     if (shapeMode) {
         place(IDC_COLOR_BUTTON, x0, y, sw, sw);
         ApplyWindowEllipseRgn(GetDlgItem(settings, IDC_COLOR_BUTTON));
-        int px = x0 + sw + 10;
+        int px = x0 + sw + Ui(10);
         const int ids[6] = {
             IDC_PRESET_COLOR0, IDC_PRESET_COLOR1, IDC_PRESET_COLOR2,
             IDC_PRESET_COLOR3, IDC_PRESET_COLOR4, IDC_PRESET_COLOR5
@@ -1161,15 +1754,15 @@ static void LayoutColorRail(HWND settings)
             ApplyWindowEllipseRgn(GetDlgItem(settings, ids[i]));
             px += sw + gap;
         }
-        y += sw + 12;
+        y += sw + Ui(12);
     }
 
     if (outlineOn) {
-        place(IDC_OUTLINE_COLOR_LBL, x0, y, cardR - cardL - 2 * padX, 16);
-        y += 20;
+        place(IDC_OUTLINE_COLOR_LBL, x0, y, cardR - cardL - 2 * padX, Ui(16));
+        y += Ui(20);
         place(IDC_OUTLINE_COLOR, x0, y, sw, sw);
         ApplyWindowEllipseRgn(GetDlgItem(settings, IDC_OUTLINE_COLOR));
-        y += sw + 4;
+        y += sw + Ui(4);
     }
 
     g_colorRailCard = { cardL, cardT, cardR, max(y, contentBottom) + padBot };
@@ -1225,7 +1818,7 @@ static void LayoutOffsetEdits(HWND hDlg)
     SelectObject(hdc, old);
     ReleaseDC(hDlg, hdc);
     // Tight height ≈ font — single-line EDIT top-aligns in tall boxes
-    const int hEdit = tm.tmHeight + 8;
+    const int hEdit = tm.tmHeight + Ui(8);
 
     auto fix = [&](int id) {
         HWND h = GetDlgItem(hDlg, id);
@@ -1242,7 +1835,7 @@ static void LayoutOffsetEdits(HWND hDlg)
         RECT r; GetWindowRect(h, &r);
         MapWindowPoints(NULL, hDlg, (LPPOINT)&r, 2);
         int cy = (r.top + r.bottom) / 2;
-        int w = max(52, r.right - r.left);
+        int w = max(Ui(52), r.right - r.left);
         SetWindowPos(h, NULL, r.left, cy - hEdit / 2, w, hEdit,
             SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         SendMessageW(h, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(0, 0));
@@ -1349,25 +1942,25 @@ static void PaintSettingsChrome(HWND dlg, HDC hdc)
     if (host) {
         RECT hr; GetWindowRect(host, &hr);
         MapWindowPoints(NULL, dlg, (LPPOINT)&hr, 2);
-        InflateRect(&hr, 14, 14);
-        FillRoundRectGdi(hdc, hr, 16, kColSurface, kColSurface);
+        InflateRect(&hr, Ui(14), Ui(14));
+        FillRoundRectGdi(hdc, hr, Ui(16), kColSurface, kColSurface);
     }
 
     // Color rail card — sized by LayoutColorRail so all swatches sit inside
     if (g_colorRailCard.right > g_colorRailCard.left && g_colorRailCard.bottom > g_colorRailCard.top) {
         // No border frame — solid rounded block only
-        FillRoundRectGdi(hdc, g_colorRailCard, 16, kColSurface, kColSurface);
+        FillRoundRectGdi(hdc, g_colorRailCard, Ui(16), kColSurface, kColSurface);
     }
 
     // Soft rounded brand tile
-    RECT logo = { 22, 24, 52, 54 };
-    FillRoundRectGdi(hdc, logo, 12, kColAccent, kColAccent);
+    RECT logo = { Ui(22), Ui(24), Ui(52), Ui(54) };
+    FillRoundRectGdi(hdc, logo, Ui(12), kColAccent, kColAccent);
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, kColOnPrimary);
     HFONT oldF = (HFONT)SelectObject(hdc, g_fontUiBold ? g_fontUiBold : GetStockObject(DEFAULT_GUI_FONT));
     DrawTextW(hdc, L"C", -1, &logo, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     SetTextColor(hdc, P.sideText);
-    RECT brc = { 62, 24, sideW - 12, 54 };
+    RECT brc = { Ui(62), Ui(24), sideW - Ui(12), Ui(54) };
     if (g_fontHeading) SelectObject(hdc, g_fontHeading);
     DrawTextW(hdc, L"Crosshair", -1, &brc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     SelectObject(hdc, oldF);
@@ -1424,8 +2017,8 @@ static void DrawOwnerCombo(DRAWITEMSTRUCT* dis)
         SetTextColor(mem, fg);
         HFONT oldF = (HFONT)SelectObject(mem, g_fontUi ? g_fontUi : GetStockObject(DEFAULT_GUI_FONT));
         RECT tr = local;
-        tr.left += 12;
-        tr.right -= 10;
+        tr.left += Ui(12);
+        tr.right -= Ui(10);
         DrawTextW(mem, text, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         SelectObject(mem, oldF);
     }
@@ -1484,8 +2077,8 @@ static void DrawOwnerButton(DRAWITEMSTRUCT* dis)
 
         // Outline: pill switch — must not look like the color swatch
         if (id == IDC_OUTLINE_CHECK) {
-            const int sw = min(bw - 2, 42);
-            const int sh = min(bh - 2, 22);
+            const int sw = min(bw - 2, Ui(42));
+            const int sh = min(bh - 2, Ui(22));
             const int x = 1;
             const int y = (bh - sh) / 2;
             RECT trackRc = { x, y, x + sw, y + sh };
@@ -1493,9 +2086,9 @@ static void DrawOwnerButton(DRAWITEMSTRUCT* dis)
                 : (g_uiThemeDark ? kColSurface2 : RGB(210, 210, 216));
             if (hover > 0.3f && !checked) trackCol = kColBorder;
             FillRoundRectGdi(mem, trackRc, sh / 2, trackCol, trackCol);
-            const int knob = sh - 6;
-            const int kx = checked ? (x + sw - knob - 3) : (x + 3);
-            const int ky = y + 3;
+            const int knob = sh - Ui(6);
+            const int kx = checked ? (x + sw - knob - Ui(3)) : (x + Ui(3));
+            const int ky = y + Ui(3);
             HBRUSH kb = CreateSolidBrush(RGB(255, 255, 255));
             HPEN kp = CreatePen(PS_SOLID, 1, RGB(255, 255, 255));
             HGDIOBJ ob = SelectObject(mem, kb);
@@ -1510,20 +2103,20 @@ static void DrawOwnerButton(DRAWITEMSTRUCT* dis)
             return;
         }
 
-        const int box = 18;
+        const int box = Ui(18);
         const int y = (bh - box) / 2;
-        const int x = 2;
+        const int x = Ui(2);
         RECT boxRc = { x, y, x + box, y + box };
         COLORREF fill = checked ? kColAccent : (g_uiThemeDark ? kColSurface2 : RGB(255, 255, 255));
         COLORREF bd = checked ? kColAccent : kColBorder;
         if (hover > 0.3f) bd = kColAccent;
-        FillRoundRectGdi(mem, boxRc, 4, fill, bd);
+        FillRoundRectGdi(mem, boxRc, Ui(4), fill, bd);
         if (checked) {
-            HPEN pen = CreatePen(PS_SOLID, 2, kColOnPrimary);
+            HPEN pen = CreatePen(PS_SOLID, max(1, Ui(2)), kColOnPrimary);
             HGDIOBJ oldP = SelectObject(mem, pen);
-            MoveToEx(mem, x + 4, y + box / 2, NULL);
-            LineTo(mem, x + box / 2 - 1, y + box - 5);
-            LineTo(mem, x + box - 4, y + 5);
+            MoveToEx(mem, x + Ui(4), y + box / 2, NULL);
+            LineTo(mem, x + box / 2 - 1, y + box - Ui(5));
+            LineTo(mem, x + box - Ui(4), y + Ui(5));
             SelectObject(mem, oldP);
             DeleteObject(pen);
         }
@@ -1532,7 +2125,7 @@ static void DrawOwnerButton(DRAWITEMSTRUCT* dis)
         SetBkMode(mem, TRANSPARENT);
         SetTextColor(mem, kColText);
         HFONT oldF = (HFONT)SelectObject(mem, g_fontUi);
-        RECT tr = { x + box + 10, 0, bw, bh };
+        RECT tr = { x + box + Ui(10), 0, bw, bh };
         DrawTextW(mem, text, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         SelectObject(mem, oldF);
         BitBlt(dis->hDC, dis->rcItem.left, dis->rcItem.top, bw, bh, mem, 0, 0, SRCCOPY);
@@ -1574,7 +2167,7 @@ static void DrawOwnerButton(DRAWITEMSTRUCT* dis)
             DeleteObject(pen);
         }
         else {
-            FillRoundRectGdi(mem, local, 8, c, bd);
+            FillRoundRectGdi(mem, local, Ui(8), c, bd);
         }
 
         BitBlt(dis->hDC, dis->rcItem.left, dis->rcItem.top, bw, bh, mem, 0, 0, SRCCOPY);
@@ -1610,14 +2203,14 @@ static void DrawOwnerButton(DRAWITEMSTRUCT* dis)
     if (pressed) bg = primary ? kColAccentDim : kColBorder;
 
     // Soft corners — not stadium pills on wide Save/Cancel
-    const int rad = isNav ? 10 : 10;
+    const int rad = Ui(10);
 
     if (isNav) {
-        RECT pill = { 8, 4, bw - 8, bh - 4 };
+        RECT pill = { Ui(8), Ui(4), bw - Ui(8), bh - Ui(4) };
         FillRoundRectGdi(mem, pill, rad, bg, bg);
         if (selected) {
-            RECT bar = { 8, 10, 11, bh - 10 };
-            FillRoundRectGdi(mem, bar, 2, kColAccent, kColAccent);
+            RECT bar = { Ui(8), Ui(10), Ui(11), bh - Ui(10) };
+            FillRoundRectGdi(mem, bar, Ui(2), kColAccent, kColAccent);
         }
     }
     else {
@@ -1642,7 +2235,7 @@ static void DrawOwnerButton(DRAWITEMSTRUCT* dis)
     HFONT oldF = (HFONT)SelectObject(mem, (selected || primary) ? g_fontUiBold : g_fontUi);
     if (isNav) {
         RECT tr = local;
-        tr.left += 26;
+        tr.left += Ui(26);
         DrawTextW(mem, text, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
     else {
@@ -1982,7 +2575,7 @@ static INT_PTR CALLBACK HotkeyCapDlgProc(HWND dlg, UINT msg, WPARAM wParam, LPAR
     (void)lParam;
     switch (msg) {
     case WM_INITDIALOG:
-        EnsureUiBrushes();
+        ScaleDialogToCurrentUiFit(dlg);
         TryEnableWin11Styling(dlg, g_uiThemeDark);
         ApplySettingsWindowChrome(dlg, g_uiThemeDark);
         ThemeControlTree(dlg);
@@ -2819,7 +3412,7 @@ static INT_PTR CALLBACK ColorPickerDlgProc(HWND dlg, UINT msg, WPARAM wParam, LP
     switch (msg) {
     case WM_INITDIALOG: {
         g_cp.dlg = dlg;
-        EnsureUiBrushes();
+        ScaleDialogToCurrentUiFit(dlg);
         TryEnableWin11Styling(dlg, g_uiThemeDark);
         ApplySettingsWindowChrome(dlg, g_uiThemeDark);
         ThemeControlTree(dlg);
@@ -3017,9 +3610,6 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
 
             SetDlgItemInt(hDlg, IDC_OFFSETX_EDIT, g_set.offsetX, TRUE);
             SetDlgItemInt(hDlg, IDC_OFFSETY_EDIT, g_set.offsetY, TRUE);
-            LayoutSquarePresets(hDlg);
-            LayoutOffsetEdits(hDlg);
-            StyleSectionLabels(hDlg);
             UpdateAppearanceControlEnable(hDlg);
         }
         else if (dlgId == IDD_TAB_BEHAVIOR)
@@ -3127,7 +3717,7 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
     {
         MEASUREITEMSTRUCT* mis = (MEASUREITEMSTRUCT*)lParam;
         if (mis && mis->CtlType == ODT_COMBOBOX) {
-            mis->itemHeight = 28;
+            mis->itemHeight = max(18, Ui(28));
             return TRUE;
         }
         break;
@@ -3446,6 +4036,20 @@ static void PositionTabPage(HWND parent, HWND page)
         SWP_NOACTIVATE);
 }
 
+static void ApplyScaledComboMetrics(HWND hDlg)
+{
+    if (!hDlg) return;
+    const int ih = max(18, Ui(28));
+    const int ids[] = { IDC_MODE_COMBO, IDC_CROSS_COMBO, IDC_PROFILE_COMBO };
+    for (int id : ids) {
+        HWND h = GetDlgItem(hDlg, id);
+        if (!h) continue;
+        SendMessageW(h, CB_SETITEMHEIGHT, (WPARAM)-1, ih);
+        SendMessageW(h, CB_SETITEMHEIGHT, 0, ih);
+        ApplyWindowRoundRgn(h, Ui(12));
+    }
+}
+
 static void RecreateSettingsTab(HWND parent, int index)
 {
     if (!parent || index < 0 || index > 2) return;
@@ -3453,6 +4057,7 @@ static void RecreateSettingsTab(HWND parent, int index)
     if (g_hSettingsTabs[index]) {
         if (g_hCurrentTab == g_hSettingsTabs[index])
             g_hCurrentTab = NULL;
+        ForgetDesignSubtree(g_hSettingsTabs[index]);
         DestroyWindow(g_hSettingsTabs[index]);
         g_hSettingsTabs[index] = NULL;
     }
@@ -3461,7 +4066,34 @@ static void RecreateSettingsTab(HWND parent, int index)
     if (!g_hSettingsTabs[index]) return;
     LONG st = GetWindowLongW(g_hSettingsTabs[index], GWL_STYLE);
     SetWindowLongW(g_hSettingsTabs[index], GWL_STYLE, st | WS_CLIPSIBLINGS | WS_CLIPCHILDREN);
-    PositionTabPage(parent, g_hSettingsTabs[index]);
+
+    // Template coords are design (fit 1.0) — store, then apply current scale absolutely
+    {
+        HWND host = GetDlgItem(parent, IDC_CONTENT_HOST);
+        bool placed = false;
+        if (host) {
+            for (const auto& e : g_uiDesignRects) {
+                if (e.hwnd == host) {
+                    UpsertDesignRect(g_hSettingsTabs[index], parent, e.x, e.y, e.w, e.h);
+                    placed = true;
+                    break;
+                }
+            }
+        }
+        if (!placed) {
+            RECT r{};
+            GetWindowRect(g_hSettingsTabs[index], &r);
+            MapWindowPoints(nullptr, parent, (LPPOINT)&r, 2);
+            UpsertDesignRect(g_hSettingsTabs[index], parent,
+                r.left, r.top, max(1, r.right - r.left), max(1, r.bottom - r.top));
+        }
+        CaptureDesignSubtree(g_hSettingsTabs[index], true);
+    }
+    ApplyAdaptiveSettingsLayout(parent);
+    ApplyScaledComboMetrics(g_hSettingsTabs[index]);
+    LayoutOffsetEdits(g_hSettingsTabs[index]);
+    StyleSectionLabels(g_hSettingsTabs[index]);
+    // Tab already placed by adaptive layout; keep metrics/fonts fresh
     ThemeControlTree(g_hSettingsTabs[index]);
     ShowWindow(g_hSettingsTabs[index], (index == g_settingsNav) ? SW_SHOW : SW_HIDE);
     if (index == g_settingsNav) {
@@ -3483,6 +4115,7 @@ static void EnsureSettingsTabs(HWND parent)
         else if (g_hSettingsTabs[i]) {
             if (g_hCurrentTab == g_hSettingsTabs[i])
                 g_hCurrentTab = NULL;
+            ForgetDesignSubtree(g_hSettingsTabs[i]);
             DestroyWindow(g_hSettingsTabs[i]);
             g_hSettingsTabs[i] = NULL;
         }
@@ -3500,6 +4133,7 @@ static void SwitchTab(HWND hParent, int tabIndex)
         if (g_hSettingsTabs[i]) {
             if (g_hCurrentTab == g_hSettingsTabs[i])
                 g_hCurrentTab = NULL;
+            ForgetDesignSubtree(g_hSettingsTabs[i]);
             DestroyWindow(g_hSettingsTabs[i]);
             g_hSettingsTabs[i] = NULL;
         }
@@ -3522,12 +4156,14 @@ static void DestroySettingsTabs()
 {
     for (int i = 0; i < 3; ++i) {
         if (g_hSettingsTabs[i]) {
+            ForgetDesignSubtree(g_hSettingsTabs[i]);
             DestroyWindow(g_hSettingsTabs[i]);
             g_hSettingsTabs[i] = NULL;
         }
     }
     g_hCurrentTab = NULL;
     g_hSettingsDlg = NULL;
+    ResetUiFitScale();
 }
 
 
@@ -3540,7 +4176,6 @@ static INT_PTR CALLBACK SettingsDlgProc(HWND dlg, UINT msg, WPARAM wParam, LPARA
     {
     case WM_INITDIALOG:
     {
-        EnsureUiBrushes();
         g_snapThemeDark = g_uiThemeDark;
         g_settingsDialogOpen = true;
         g_settingsNav = 0;
@@ -3550,6 +4185,9 @@ static INT_PTR CALLBACK SettingsDlgProc(HWND dlg, UINT msg, WPARAM wParam, LPARA
         g_snapToggleVk = g_toggle_vk;
         g_snapCycleMod = g_cycle_mod;
         g_snapCycleVk = g_cycle_vk;
+
+        // Template size by default (readable); user can resize — content scales with the window
+        InitSettingsUiScale(dlg);
 
         TryEnableWin11Styling(dlg, g_uiThemeDark);
         ApplySettingsWindowChrome(dlg, g_uiThemeDark);
@@ -3579,17 +4217,31 @@ static INT_PTR CALLBACK SettingsDlgProc(HWND dlg, UINT msg, WPARAM wParam, LPARA
         if (g_fontUiSmall)
             SendDlgItemMessageW(dlg, IDC_OUTLINE_COLOR_LBL, WM_SETFONT, (WPARAM)g_fontUiSmall, TRUE);
 
-        RECT rc; GetWindowRect(dlg, &rc);
-        int ww = rc.right - rc.left, hh = rc.bottom - rc.top;
-        int sx = GetSystemMetrics(SM_CXSCREEN), sy = GetSystemMetrics(SM_CYSCREEN);
-        SetWindowPos(dlg, NULL, (sx - ww) / 2, (sy - hh) / 2, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
-
         if (hPreview) {
             InvalidateRect(hPreview, NULL, FALSE);
             UpdateWindow(hPreview);
         }
         return TRUE;
     }
+
+    case WM_GETMINMAXINFO:
+    {
+        // Maximize to the monitor work area
+        MINMAXINFO* mmi = (MINMAXINFO*)lParam;
+        RECT wa{};
+        GetMonitorWorkArea(dlg, &wa);
+        mmi->ptMaxPosition.x = wa.left;
+        mmi->ptMaxPosition.y = wa.top;
+        mmi->ptMaxSize.x = wa.right - wa.left;
+        mmi->ptMaxSize.y = wa.bottom - wa.top;
+        return 0;
+    }
+
+    case WM_SIZE:
+        // Maximize / restore — reflow so preview and all controls stay visible
+        if (!g_uiScaling && wParam != SIZE_MINIMIZED)
+            FitSettingsToClient(dlg);
+        return TRUE;
 
     case WM_TIMER:
         if (wParam == kLivePreviewTimer) {
@@ -3809,7 +4461,7 @@ static void PaintPreviewControl(HWND hPreview, HDC hdc,
     // Preview surface is always dark (readable crosshair in light + dark UI)
     const COLORREF previewBg = RGB(16, 16, 20);
     const COLORREF previewCell = RGB(42, 42, 50);
-    const int radius = 20;
+    const int radius = Ui(20);
     FillRoundRectGdi(mem, rc, radius, previewBg, previewBg);
 
     // Checkerboard clipped to rounded interior via GDI+
@@ -3825,7 +4477,7 @@ static void PaintPreviewControl(HWND hPreview, HDC hdc,
         clipPath.CloseFigure();
         gClip.SetClip(&clipPath);
 
-        const int cell = 12;
+        const int cell = max(6, Ui(12));
         SolidBrush cellBr(Color(255, GetRValue(previewCell), GetGValue(previewCell), GetBValue(previewCell)));
         for (int y = 0; y < h; y += cell) {
             for (int x = 0; x < w; x += cell) {
@@ -3837,7 +4489,7 @@ static void PaintPreviewControl(HWND hPreview, HDC hdc,
 
     Graphics g(mem);
     g.SetSmoothingMode(SmoothingModeAntiAlias);
-    g.SetClip(Rect(4, 4, w - 8, h - 8));
+    g.SetClip(Rect(Ui(4), Ui(4), w - Ui(8), h - Ui(8)));
 
     int box = min(w, h);
     int maxHalf = max(8, box / 2 - 12);
