@@ -321,6 +321,7 @@ static const int HK_TOGGLE = 7001;
 static const int HK_CYCLE = 7002;
 static UINT g_toggle_mod = 0, g_toggle_vk = 0;
 static UINT g_cycle_mod = 0, g_cycle_vk = 0;
+static bool g_toggleRegOk = true, g_cycleRegOk = true; // false = combo taken by another app
 
 static COLORREF LerpColor(COLORREF a, COLORREF b, float t)
 {
@@ -2428,8 +2429,12 @@ static std::wstring FormatHotkeyString(UINT mod, UINT vk)
 static void UpdateHotkeyLabels(HWND hProfilesDlg)
 {
     if (!hProfilesDlg) return;
-    SetDlgItemTextW(hProfilesDlg, IDC_HOTKEY_TOGGLE_DISP, FormatHotkeyString(g_toggle_mod, g_toggle_vk).c_str());
-    SetDlgItemTextW(hProfilesDlg, IDC_HOTKEY_CYCLE_DISP, FormatHotkeyString(g_cycle_mod, g_cycle_vk).c_str());
+    std::wstring t = FormatHotkeyString(g_toggle_mod, g_toggle_vk);
+    std::wstring c = FormatHotkeyString(g_cycle_mod, g_cycle_vk);
+    if (g_toggle_vk && !g_toggleRegOk) t += L"  (in use)";
+    if (g_cycle_vk && !g_cycleRegOk) c += L"  (in use)";
+    SetDlgItemTextW(hProfilesDlg, IDC_HOTKEY_TOGGLE_DISP, t.c_str());
+    SetDlgItemTextW(hProfilesDlg, IDC_HOTKEY_CYCLE_DISP, c.c_str());
 }
 
 static void DestroyBehaviorTooltip()
@@ -2466,15 +2471,18 @@ static void RegisterOverlayHotkeys()
 {
     UnregisterOverlayHotkeys();
     // Prefer message-only host; fall back to overlay window if host missing.
+    g_toggleRegOk = g_cycleRegOk = true;
     HWND target = g_hHotkeyHost ? g_hHotkeyHost : g_hOverlay;
     if (!target) return;
     if (g_toggle_vk != 0) {
-        if (!TryRegisterHotkey(target, HK_TOGGLE, g_toggle_mod, g_toggle_vk) && g_hOverlay && target != g_hOverlay)
-            TryRegisterHotkey(g_hOverlay, HK_TOGGLE, g_toggle_mod, g_toggle_vk);
+        g_toggleRegOk = TryRegisterHotkey(target, HK_TOGGLE, g_toggle_mod, g_toggle_vk);
+        if (!g_toggleRegOk && g_hOverlay && target != g_hOverlay)
+            g_toggleRegOk = TryRegisterHotkey(g_hOverlay, HK_TOGGLE, g_toggle_mod, g_toggle_vk);
     }
     if (g_cycle_vk != 0) {
-        if (!TryRegisterHotkey(target, HK_CYCLE, g_cycle_mod, g_cycle_vk) && g_hOverlay && target != g_hOverlay)
-            TryRegisterHotkey(g_hOverlay, HK_CYCLE, g_cycle_mod, g_cycle_vk);
+        g_cycleRegOk = TryRegisterHotkey(target, HK_CYCLE, g_cycle_mod, g_cycle_vk);
+        if (!g_cycleRegOk && g_hOverlay && target != g_hOverlay)
+            g_cycleRegOk = TryRegisterHotkey(g_hOverlay, HK_CYCLE, g_cycle_mod, g_cycle_vk);
     }
 }
 
@@ -2633,6 +2641,26 @@ static INT_PTR CALLBACK HotkeyCapDlgProc(HWND dlg, UINT msg, WPARAM wParam, LPAR
     return FALSE;
 }
 
+// Keep values from config.ini / profiles.ini inside the ranges the UI and renderer support
+// (a hand-edited or stale file must not produce an invisible crosshair).
+static void ClampSettings(Settings& s)
+{
+    auto clampi = [](int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); };
+    if (s.mode != Mode::PNG && s.mode != Mode::SHAPE) s.mode = Mode::SHAPE;
+    s.shape = (ShapeType)clampi((int)s.shape, (int)ShapeType::DOT, (int)ShapeType::TSHAPE);
+    s.pngIndex = clampi(s.pngIndex, 0, max(0, (int)g_imageNames.size() - 1));
+    s.size = clampi(s.size, 1, 256);
+    s.thickness = clampi(s.thickness, 1, 20);
+    s.gap = clampi(s.gap, 0, 50);
+    s.opacity = clampi(s.opacity, 0, 255);
+    s.outlineThickness = clampi(s.outlineThickness, 1, 20);
+    s.rmbHideDelay = clampi(s.rmbHideDelay, 0, 2000);
+    s.offsetX = clampi(s.offsetX, -4096, 4096);
+    s.offsetY = clampi(s.offsetY, -4096, 4096);
+    s.color &= 0x00FFFFFF;
+    s.outlineColor &= 0x00FFFFFF;
+}
+
 static void EnsureDefaultSettings()
 {
     g_set.offsetX = 0;
@@ -2739,6 +2767,7 @@ static void LoadSettingsFromConfig()
     g_set.outlineThickness = ReadIntFromIni(L"General", L"outlineThickness", g_set.outlineThickness);
 
     g_set.rmbHideDelay = ReadIntFromIni(L"General", L"rmbHideDelay", 0);
+    ClampSettings(g_set);
 
 
     unsigned t = ReadUIntFromIni(L"Hotkeys", L"toggle", 0);
@@ -2829,6 +2858,7 @@ static Settings LoadProfile(const std::wstring& name)
     s.outlineColor = (COLORREF)ReadIntFromProfiles(section.c_str(), L"outlineColor", s.outlineColor);
     s.outlineThickness = ReadIntFromProfiles(section.c_str(), L"outlineThickness", s.outlineThickness);
 
+    ClampSettings(s);
     return s;
 }
 
@@ -2919,143 +2949,197 @@ static Color GdiplusColorFrom(COLORREF cr, int alpha)
     return Color((BYTE)alpha, GetRValue(cr), GetGValue(cr), GetBValue(cr));
 }
 
-// Draw shape with optional outline
-template<typename Fn>
-static void DrawWithOutline(Graphics& g, Fn drawShape,
-    Color mainColor, int mainThickness,
-    bool outlineEnabled, Color outlineColor, int outlineThickness)
-{
-    if (outlineEnabled && outlineThickness > 0) {
-        // Outline layer (wider stroke)
-        int outlinePenWidth = max(1, mainThickness + outlineThickness * 2);
-        drawShape(g, outlineColor, outlinePenWidth);
-    }
+// ---------- Shape drawing ----------
+// Straight strokes are laid out as whole-pixel rectangles (crisp at any thickness, exact gap);
+// curves are anti-aliased. Shapes are drawn fully opaque: overall opacity is applied once,
+// by the caller (layered-window constant alpha / preview layer alpha), so outline and fill
+// never show through each other.
 
-    // Main stroke on top
-    drawShape(g, mainColor, max(1, mainThickness));
+struct PxRect { int x, y, w, h; };
+
+static int FloorDiv2(int v) { return (v >= 0) ? v / 2 : -((-v + 1) / 2); }
+
+static void FillPxRects(Graphics& g, const PxRect* rects, int n, const Settings& s)
+{
+    g.SetSmoothingMode(SmoothingModeNone);
+    g.SetPixelOffsetMode(PixelOffsetModeHalf); // pixel i covers [i, i+1] → integer rects are exact
+    if (s.outlineEnabled && s.outlineThickness > 0) {
+        SolidBrush ob(GdiplusColorFrom(s.outlineColor, 255));
+        const int o = s.outlineThickness;
+        for (int i = 0; i < n; ++i)
+            g.FillRectangle(&ob, rects[i].x - o, rects[i].y - o, rects[i].w + 2 * o, rects[i].h + 2 * o);
+    }
+    SolidBrush mb(GdiplusColorFrom(s.color, 255));
+    for (int i = 0; i < n; ++i)
+        g.FillRectangle(&mb, rects[i].x, rects[i].y, rects[i].w, rects[i].h);
 }
 
+// Four arms around (cx, cy). armReach = center → tip, gap = empty pixels between opposite arms.
+static void DrawCrossArms(Graphics& g, int cx, int cy, int armReach, const Settings& s)
+{
+    const int t = max(1, s.thickness);
+    const int gap = max(0, s.gap);
+    const int c0x = cx - t / 2;            // stroke spans [c0, c0 + t)
+    const int c0y = cy - t / 2;
+    const int len = max(1, armReach - gap / 2);
+    const int leftInner = c0x + FloorDiv2(t - gap);
+    const int rightInner = leftInner + gap;
+    const int topInner = c0y + FloorDiv2(t - gap);
+    const int bottomInner = topInner + gap;
+    const PxRect r[4] = {
+        { leftInner - len, c0y, len, t },
+        { rightInner,      c0y, len, t },
+        { c0x, topInner - len,  t, len },
+        { c0x, bottomInner,     t, len },
+    };
+    FillPxRects(g, r, 4, s);
+}
+
+static void UseCurveQuality(Graphics& g)
+{
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetPixelOffsetMode(PixelOffsetModeHalf);
+}
+
+// Center of a stroke of width t whose pixel span is [c - t/2, c - t/2 + t) — keeps curves
+// aligned with the rectangle strokes.
+static REAL StrokeCenter(int c, int t)
+{
+    return (REAL)(c - t / 2) + (REAL)t * 0.5f;
+}
 
 // Draw shape by type
 static void DrawShapeGeneric(Graphics& g, ShapeType shape, int cx, int cy, const Settings& s)
 {
-    auto mainColor = GdiplusColorFrom(s.color, s.opacity);
-    auto outlineColor = GdiplusColorFrom(s.outlineColor, s.opacity);
+    const Color mainColor = GdiplusColorFrom(s.color, 255);
+    const Color outlineColor = GdiplusColorFrom(s.outlineColor, 255);
+    const bool outline = s.outlineEnabled && s.outlineThickness > 0;
+    const int o = outline ? s.outlineThickness : 0;
+    const int t = max(1, s.thickness);
 
     switch (shape)
     {
     case ShapeType::DOT:
     {
-        auto dotDrawer = [&](Graphics& g, Color c, int thick) {
-            // Filled dot
-            SolidBrush br(c);
-            g.FillEllipse(&br, cx - s.size, cy - s.size, s.size * 2, s.size * 2);
-            };
-
-        if (s.outlineEnabled && s.outlineThickness > 0) {
-            Pen op(outlineColor, (REAL)s.outlineThickness);
-            op.SetAlignment(PenAlignmentCenter);
-            g.DrawEllipse(&op, cx - s.size, cy - s.size, s.size * 2, s.size * 2);
+        UseCurveQuality(g);
+        const REAL fx = (REAL)cx + 0.5f, fy = (REAL)cy + 0.5f;
+        const REAL r = (REAL)max(1, s.size);
+        if (outline) {
+            // Outline fully outside the dot: same visible width as on other shapes
+            SolidBrush ob(outlineColor);
+            const REAL ro = r + (REAL)o;
+            g.FillEllipse(&ob, fx - ro, fy - ro, ro * 2, ro * 2);
         }
-
-        dotDrawer(g, mainColor, s.thickness);
+        SolidBrush br(mainColor);
+        g.FillEllipse(&br, fx - r, fy - r, r * 2, r * 2);
     }
     break;
 
     case ShapeType::CROSS:
-    {
-        auto crossDrawer = [&](Graphics& g, Color c, int thick) {
-            Pen pen(c, (REAL)thick);
-            pen.SetLineCap(LineCapSquare, LineCapSquare, DashCapFlat);
-            int half = s.size / 2, gap = s.gap / 2;
-            g.DrawLine(&pen, cx - half, cy, cx - gap, cy);
-            g.DrawLine(&pen, cx + gap, cy, cx + half, cy);
-            g.DrawLine(&pen, cx, cy - half, cx, cy - gap);
-            g.DrawLine(&pen, cx, cy + gap, cx, cy + half);
-            };
-        DrawWithOutline(g, crossDrawer, mainColor, s.thickness,
-            s.outlineEnabled, outlineColor, s.outlineThickness);
-    }
-    break;
+        DrawCrossArms(g, cx, cy, s.size / 2, s);
+        break;
+
+    case ShapeType::SMALL_CROSS:
+        DrawCrossArms(g, cx, cy, s.size / 4, s);
+        break;
 
     case ShapeType::CIRCLE:
     {
-        auto circleDrawer = [&](Graphics& g, Color c, int thick) {
-            Pen pen(c, (REAL)thick);
-            g.DrawEllipse(&pen, cx - s.size, cy - s.size, s.size * 2, s.size * 2);
-            };
-        DrawWithOutline(g, circleDrawer, mainColor, s.thickness,
-            s.outlineEnabled, outlineColor, s.outlineThickness);
+        UseCurveQuality(g);
+        const REAL fx = StrokeCenter(cx, t), fy = StrokeCenter(cy, t);
+        const REAL r = (REAL)max(1, s.size);
+        if (outline) {
+            Pen op(outlineColor, (REAL)(t + 2 * o));
+            g.DrawEllipse(&op, fx - r, fy - r, r * 2, r * 2);
+        }
+        Pen pen(mainColor, (REAL)t);
+        g.DrawEllipse(&pen, fx - r, fy - r, r * 2, r * 2);
     }
     break;
 
     case ShapeType::RING:
     {
-        auto ringDrawer = [&](Graphics& g, Color c, int thick) {
-            Pen pen(c, (REAL)thick);
-            pen.SetAlignment(PenAlignmentCenter);
-
-            int arcSweep = 60;
-            int radius = s.size;
-
-            // Four arc segments
-            int startAngles[4] = {
-                45 - arcSweep / 2,
-                135 - arcSweep / 2,
-                225 - arcSweep / 2,
-                315 - arcSweep / 2
-            };
-
-            for (int i = 0; i < 4; i++) {
-                g.DrawArc(&pen,
-                    (Gdiplus::REAL)(cx - radius), (Gdiplus::REAL)(cy - radius),
-                    (Gdiplus::REAL)(radius * 2), (Gdiplus::REAL)(radius * 2),
-                    (Gdiplus::REAL)startAngles[i], (Gdiplus::REAL)arcSweep);
+        UseCurveQuality(g);
+        const REAL fx = StrokeCenter(cx, t), fy = StrokeCenter(cy, t);
+        const REAL r = (REAL)max(1, s.size);
+        const REAL sweep = 60.f;
+        const REAL centers[4] = { 45.f, 135.f, 225.f, 315.f };
+        auto arcs = [&](const Color& c, REAL width, REAL extraDeg) {
+            Pen pen(c, width);
+            for (REAL mid : centers) {
+                g.DrawArc(&pen, fx - r, fy - r, r * 2, r * 2,
+                    mid - sweep / 2 - extraDeg, sweep + extraDeg * 2);
             }
-            };
-        DrawWithOutline(g, ringDrawer, mainColor, s.thickness,
-            s.outlineEnabled, outlineColor, s.outlineThickness);
-    }
-    break;
-
-    case ShapeType::SMALL_CROSS:
-    {
-        auto smallCrossDrawer = [&](Graphics& g, Color c, int thick) {
-            Pen pen(c, (REAL)thick);
-            pen.SetLineCap(LineCapSquare, LineCapSquare, DashCapFlat);
-            int half = s.size / 4, gap = s.gap / 2;
-            g.DrawLine(&pen, cx - half, cy, cx - gap, cy);
-            g.DrawLine(&pen, cx + gap, cy, cx + half, cy);
-            g.DrawLine(&pen, cx, cy - half, cx, cy - gap);
-            g.DrawLine(&pen, cx, cy + gap, cx, cy + half);
-            };
-        DrawWithOutline(g, smallCrossDrawer, mainColor, s.thickness,
-            s.outlineEnabled, outlineColor, s.outlineThickness);
+        };
+        if (outline) {
+            // Extend the outline past the flat arc ends so the ends are outlined too
+            const REAL extDeg = (REAL)o / r * (180.f / 3.14159265f);
+            arcs(outlineColor, (REAL)(t + 2 * o), extDeg);
+        }
+        arcs(mainColor, (REAL)t, 0.f);
     }
     break;
 
     case ShapeType::TSHAPE:
     {
-        auto tDrawer = [&](Graphics& g, Color c, int thick) {
-            Pen pen(c, (REAL)thick);
-            int half = s.size / 2;
-            g.DrawLine(&pen, cx - half, cy - half, cx + half, cy - half);
-            g.DrawLine(&pen, cx, cy - half, cx, cy + half);
-            };
-        DrawWithOutline(g, tDrawer, mainColor, s.thickness,
-            s.outlineEnabled, outlineColor, s.outlineThickness);
+        const int half = max(1, s.size / 2);
+        const int c0x = cx - t / 2;
+        const int c0y = cy - t / 2;
+        const int barTop = c0y - half;
+        const PxRect r[2] = {
+            { c0x + t / 2 - half, barTop, 2 * half + (t & 1), t }, // top bar
+            { c0x, barTop, t, 2 * half + t },                      // stem
+        };
+        FillPxRects(g, r, 2, s);
     }
     break;
     }
 }
 
-// ---------- Render overlay ----------
-static void RenderOverlay()
+// Draws the current crosshair (PNG or shape) fully opaque, centered at (cx, cy).
+static void DrawCrosshairOpaque(Graphics& g, int cx, int cy, const Settings& s)
 {
-    if (!g_hOverlay) return;
-    RECT rc; GetWindowRect(g_hOverlay, &rc);
-    int w = rc.right - rc.left, h = rc.bottom - rc.top;
-    if (w <= 0 || h <= 0) return;
+    if (s.mode == Mode::PNG) {
+        int idx = s.pngIndex;
+        Bitmap* src = (idx >= 0 && idx < (int)g_images.size()) ? g_images[idx] : NULL;
+        if (src && src->GetLastStatus() == Ok) {
+            g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+            g.SetPixelOffsetMode(PixelOffsetModeHalf);
+            int sw = src->GetWidth(), sh = src->GetHeight();
+            float scale = (float)s.size / (float)max(1, max(sw, sh));
+            int dw = max(1, (int)(sw * scale + 0.5f)), dh = max(1, (int)(sh * scale + 0.5f));
+            Rect dst(cx - dw / 2, cy - dh / 2, dw, dh);
+            g.DrawImage(src, dst);
+        }
+    }
+    else {
+        DrawShapeGeneric(g, s.shape, cx, cy, s);
+    }
+}
+
+// ---------- Render overlay ----------
+// The DIB is reused between renders; it's only reallocated when the overlay size changes.
+static HDC g_ovMemDC = NULL;
+static HBITMAP g_ovBmp = NULL;
+static HGDIOBJ g_ovOldBmp = NULL;
+static void* g_ovBits = NULL;
+static int g_ovW = 0, g_ovH = 0;
+
+static void ReleaseOverlaySurface()
+{
+    if (g_ovMemDC) {
+        if (g_ovOldBmp) SelectObject(g_ovMemDC, g_ovOldBmp);
+        DeleteDC(g_ovMemDC);
+    }
+    if (g_ovBmp) DeleteObject(g_ovBmp);
+    g_ovMemDC = NULL; g_ovBmp = NULL; g_ovOldBmp = NULL; g_ovBits = NULL;
+    g_ovW = g_ovH = 0;
+}
+
+static bool EnsureOverlaySurface(HDC hdcScreen, int w, int h)
+{
+    if (g_ovMemDC && g_ovBits && g_ovW == w && g_ovH == h) return true;
+    ReleaseOverlaySurface();
 
     BITMAPINFO bmi; ZeroMemory(&bmi, sizeof(bmi));
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -3065,56 +3149,46 @@ static void RenderOverlay()
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
 
-    void* pv = NULL;
+    g_ovMemDC = CreateCompatibleDC(hdcScreen);
+    g_ovBmp = CreateDIBSection(hdcScreen, &bmi, DIB_RGB_COLORS, &g_ovBits, NULL, 0);
+    if (!g_ovMemDC || !g_ovBmp || !g_ovBits) {
+        ReleaseOverlaySurface();
+        return false;
+    }
+    g_ovOldBmp = SelectObject(g_ovMemDC, g_ovBmp);
+    g_ovW = w; g_ovH = h;
+    return true;
+}
+
+static void RenderOverlay()
+{
+    if (!g_hOverlay) return;
+    RECT rc; GetWindowRect(g_hOverlay, &rc);
+    int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) return;
+
     HDC hdcScreen = GetDC(NULL);
-    HDC hdcMem = CreateCompatibleDC(hdcScreen);
-    HBITMAP hb = CreateDIBSection(hdcScreen, &bmi, DIB_RGB_COLORS, &pv, NULL, 0);
-    HBITMAP old = (HBITMAP)SelectObject(hdcMem, hb);
-    if (pv) memset(pv, 0, w * h * 4);
+    if (!EnsureOverlaySurface(hdcScreen, w, h)) {
+        ReleaseDC(NULL, hdcScreen);
+        return;
+    }
+    memset(g_ovBits, 0, (size_t)w * (size_t)h * 4);
 
     {
-        Bitmap bmp(w, h, w * 4, PixelFormat32bppARGB, (BYTE*)pv);
-        Graphics g(&bmp);  
+        // UpdateLayeredWindow expects premultiplied alpha → PARGB
+        Bitmap bmp(w, h, w * 4, PixelFormat32bppPARGB, (BYTE*)g_ovBits);
+        Graphics g(&bmp);
         g.SetCompositingQuality(CompositingQualityHighQuality);
-        g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
-
-        if (g_set.thickness <= 1) {
-            g.SetSmoothingMode(SmoothingModeNone);
-            g.SetPixelOffsetMode(PixelOffsetModeNone);
-        }
-        else {
-            g.SetSmoothingMode(SmoothingModeHighQuality);
-            g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
-        }
-
-        int cx = w / 2 + g_set.offsetX;
-        int cy = h / 2 + g_set.offsetY;
-
-        if (g_set.mode == Mode::PNG) {
-            int idx = g_set.pngIndex;
-            Bitmap* src = (idx >= 0 && idx < (int)g_images.size()) ? g_images[idx] : NULL;
-            if (src && src->GetLastStatus() == Ok) {
-                int sw = src->GetWidth(), sh = src->GetHeight();
-                float scale = (float)g_set.size / (float)max(1, max(sw, sh));
-                int dw = (int)(sw * scale), dh = (int)(sh * scale);
-                Rect dst(cx - dw / 2, cy - dh / 2, dw, dh);
-                g.DrawImage(src, dst);
-            }
-        }
-        else {
-            DrawShapeGeneric(g, g_set.shape, cx, cy, g_set);
-        }
+        DrawCrosshairOpaque(g, w / 2 + g_set.offsetX, h / 2 + g_set.offsetY, g_set);
     }
 
     SIZE sz = { w, h };
     POINT pSrc = { 0, 0 };
+    // Opacity applied exactly once, uniformly (shapes and PNGs alike)
     BYTE alpha = (BYTE)max(0, min(255, g_set.opacity));
     BLENDFUNCTION bf = { AC_SRC_OVER, 0, alpha, AC_SRC_ALPHA };
-    UpdateLayeredWindow(g_hOverlay, hdcScreen, NULL, &sz, hdcMem, &pSrc, 0, &bf, ULW_ALPHA);
+    UpdateLayeredWindow(g_hOverlay, hdcScreen, NULL, &sz, g_ovMemDC, &pSrc, 0, &bf, ULW_ALPHA);
 
-    SelectObject(hdcMem, old);
-    DeleteObject(hb);
-    DeleteDC(hdcMem);
     ReleaseDC(NULL, hdcScreen);
 }
 
@@ -3877,8 +3951,19 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
         }
         case IDC_PROFILE_SAVE:
         {
-            wchar_t name[128];
-            GetProfileNameFromCombo(hDlg, name, 128);
+            wchar_t raw[128];
+            GetProfileNameFromCombo(hDlg, raw, 128);
+            // INI section names can't hold [ ] and lose surrounding spaces
+            std::wstring nm = raw;
+            const size_t b = nm.find_first_not_of(L" \t");
+            const size_t e = nm.find_last_not_of(L" \t");
+            nm = (b == std::wstring::npos) ? L"" : nm.substr(b, e - b + 1);
+            if (nm.find_first_of(L"[]") != std::wstring::npos) {
+                MessageBoxW(GetAncestor(hDlg, GA_ROOT),
+                    L"Profile names can't contain [ or ].", L"Save profile", MB_OK | MB_ICONINFORMATION);
+                break;
+            }
+            const wchar_t* name = nm.c_str();
             if (wcslen(name) > 0) {
                 SaveProfile(name, g_set);
                 HWND cb = GetDlgItem(hDlg, IDC_PROFILE_COMBO);
@@ -3896,6 +3981,10 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
             wchar_t name[128];
             GetProfileNameFromCombo(hDlg, name, 128);
             if (wcslen(name) > 0) {
+                std::wstring q = L"Delete profile \"" + std::wstring(name) + L"\"?\n\nThis can't be undone.";
+                if (MessageBoxW(GetAncestor(hDlg, GA_ROOT), q.c_str(), L"Delete profile",
+                        MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK)
+                    break;
                 std::wstring section = L"profile_" + std::wstring(name);
                 WritePrivateProfileStringW(section.c_str(), NULL, NULL, ProfilesPath().c_str());
                 WritePrivateProfileStringW(NULL, NULL, NULL, ProfilesPath().c_str());
@@ -3925,19 +4014,27 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
             break;
 
         case IDC_HOTKEY_TOGGLE_SET:
-            if (DialogBoxParamW(g_hInst, MAKEINTRESOURCEW(IDD_HOTKEY_CAPTURE), hDlg, HotkeyCapDlgProc, 0) == IDOK) {
-                g_toggle_mod = g_capture_mod;
-                g_toggle_vk = g_capture_vk;
-                RegisterOverlayHotkeys();
-                UpdateHotkeyLabels(hDlg);
-            }
-            break;
         case IDC_HOTKEY_CYCLE_SET:
             if (DialogBoxParamW(g_hInst, MAKEINTRESOURCEW(IDD_HOTKEY_CAPTURE), hDlg, HotkeyCapDlgProc, 0) == IDOK) {
-                g_cycle_mod = g_capture_mod;
-                g_cycle_vk = g_capture_vk;
+                const bool isToggle = (LOWORD(wParam) == IDC_HOTKEY_TOGGLE_SET);
+                const UINT otherMod = isToggle ? g_cycle_mod : g_toggle_mod;
+                const UINT otherVk = isToggle ? g_cycle_vk : g_toggle_vk;
+                if (otherVk != 0 && otherVk == g_capture_vk && otherMod == g_capture_mod) {
+                    MessageBoxW(hDlg,
+                        isToggle ? L"That shortcut is already used for \"Cycle crosshair\"."
+                                 : L"That shortcut is already used for \"Show / hide\".",
+                        L"Hotkey", MB_OK | MB_ICONINFORMATION);
+                    break;
+                }
+                if (isToggle) { g_toggle_mod = g_capture_mod; g_toggle_vk = g_capture_vk; }
+                else { g_cycle_mod = g_capture_mod; g_cycle_vk = g_capture_vk; }
                 RegisterOverlayHotkeys();
                 UpdateHotkeyLabels(hDlg);
+                if (isToggle ? !g_toggleRegOk : !g_cycleRegOk) {
+                    std::wstring m = FormatHotkeyString(g_capture_mod, g_capture_vk) +
+                        L" is already taken by another application, so it won't work.\n\nPick a different shortcut.";
+                    MessageBoxW(hDlg, m.c_str(), L"Hotkey", MB_OK | MB_ICONWARNING);
+                }
             }
             break;
         case IDC_HOTKEY_TOGGLE_CLEAR:
@@ -3952,13 +4049,13 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
             break;
 
         case IDC_RESET_DEFAULTS:
+            if (MessageBoxW(GetAncestor(hDlg, GA_ROOT),
+                    L"Reset the crosshair, behavior and hotkeys to defaults?\n\n"
+                    L"Press Save to keep the reset, or Cancel to undo it.",
+                    L"Reset to defaults", MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) != IDOK)
+                break;
+            // Applied live only — Save persists it, Cancel restores the snapshot
             EnsureDefaultSettings();
-            SaveSettingsToConfig();
-            g_settingsSnapshot = g_set;
-            g_snapToggleMod = g_toggle_mod;
-            g_snapToggleVk = g_toggle_vk;
-            g_snapCycleMod = g_cycle_mod;
-            g_snapCycleVk = g_cycle_vk;
             ApplyWindowStyles();
             RegisterOverlayHotkeys();
             RenderOverlay();
@@ -4487,10 +4584,6 @@ static void PaintPreviewControl(HWND hPreview, HDC hdc,
         }
     }
 
-    Graphics g(mem);
-    g.SetSmoothingMode(SmoothingModeAntiAlias);
-    g.SetClip(Rect(Ui(4), Ui(4), w - Ui(8), h - Ui(8)));
-
     int box = min(w, h);
     int maxHalf = max(8, box / 2 - 12);
     int previewSize = min(size, maxHalf);
@@ -4502,27 +4595,37 @@ static void PaintPreviewControl(HWND hPreview, HDC hdc,
     cx += ox;
     cy += oy;
 
-    if (isPng) {
-        if (idx >= 0 && idx < (int)g_images.size() && g_images[idx] && g_images[idx]->GetLastStatus() == Ok) {
-            Bitmap* src = g_images[idx];
-            int sw = src->GetWidth(), sh = src->GetHeight();
-            float scale = min((float)(w - 24) / sw, (float)(h - 24) / sh);
-            float sizeScale = (float)previewSize / (float)max(1, max(sw, sh));
-            scale = min(scale, sizeScale);
-            int dw = max(1, (int)(sw * scale)), dh = max(1, (int)(sh * scale));
-            Rect dst(cx - dw / 2, cy - dh / 2, dw, dh);
-            g.DrawImage(src, dst);
+    // Draw the crosshair opaque into its own layer, then composite it once with the
+    // opacity — same model as the overlay, so the preview matches what's on screen.
+    {
+        Bitmap layer(w, h, PixelFormat32bppPARGB);
+        {
+            Graphics lg(&layer);
+            lg.Clear(Color(0, 0, 0, 0));
+            lg.SetCompositingQuality(CompositingQualityHighQuality);
+            Settings s = g_set;
+            s.mode = isPng ? Mode::PNG : Mode::SHAPE;
+            if (isPng) s.pngIndex = idx; else s.shape = (ShapeType)idx;
+            s.color = color;
+            s.size = isPng ? min(size, max(1, min(w, h) - 24)) : previewSize;
+            s.thickness = thickness;
+            s.gap = gap;
+            DrawCrosshairOpaque(lg, cx, cy, s);
         }
-    }
-    else {
-        Settings s = g_set;
-        s.shape = (ShapeType)idx;
-        s.color = color;
-        s.size = previewSize;
-        s.thickness = thickness;
-        s.gap = gap;
-        s.opacity = opacity;
-        DrawShapeGeneric(g, s.shape, cx, cy, s);
+
+        Graphics g(mem);
+        g.SetClip(Rect(Ui(4), Ui(4), w - Ui(8), h - Ui(8)));
+        const REAL a = (REAL)max(0, min(255, opacity)) / 255.f;
+        ColorMatrix cm = {
+            1, 0, 0, 0, 0,
+            0, 1, 0, 0, 0,
+            0, 0, 1, 0, 0,
+            0, 0, 0, a, 0,
+            0, 0, 0, 0, 1
+        };
+        ImageAttributes ia;
+        ia.SetColorMatrix(&cm, ColorMatrixFlagsDefault, ColorAdjustTypeBitmap);
+        g.DrawImage(&layer, Rect(0, 0, w, h), 0, 0, w, h, UnitPixel, &ia);
     }
 
     BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
@@ -4558,6 +4661,70 @@ LRESULT CALLBACK PreviewProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
     }
     }
     return CallWindowProcW(g_PreviewOrigProc, hWnd, msg, wParam, lParam);
+}
+
+// Cover `mon` with the overlay. Re-renders only when the rect actually changed
+// (monitor switch, resolution change) — otherwise at most re-asserts topmost.
+static void PlaceOverlayOnMonitor(HMONITOR mon, bool reassertTopmost)
+{
+    MONITORINFO mi{ sizeof(mi) };
+    if (!g_hOverlay || !mon || !GetMonitorInfoW(mon, &mi)) return;
+    RECT cur{};
+    GetWindowRect(g_hOverlay, &cur);
+    if (!EqualRect(&cur, &mi.rcMonitor)) {
+        SetWindowPos(g_hOverlay, HWND_TOPMOST,
+            mi.rcMonitor.left, mi.rcMonitor.top,
+            mi.rcMonitor.right - mi.rcMonitor.left,
+            mi.rcMonitor.bottom - mi.rcMonitor.top,
+            SWP_NOACTIVATE);
+        RenderOverlay();
+    }
+    else if (reassertTopmost && g_visible) {
+        SetWindowPos(g_hOverlay, HWND_TOPMOST, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
+static HMONITOR ForegroundMonitor()
+{
+    HWND fg = GetForegroundWindow();
+    return MonitorFromWindow(fg ? fg : GetDesktopWindow(), MONITOR_DEFAULTTOPRIMARY);
+}
+
+// ---------- Tray icon / settings entry points ----------
+static UINT g_msgTaskbarCreated = 0;
+static const UINT WM_APP_OPEN_SETTINGS = WM_APP + 2; // sent by a second launched instance
+static const UINT kTrayIconId = 1000;
+
+static void AddTrayIcon(HWND hwnd)
+{
+    NOTIFYICONDATAW nid; ZeroMemory(&nid, sizeof(nid)); nid.cbSize = sizeof(nid);
+    nid.hWnd = hwnd; nid.uID = kTrayIconId; nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
+    nid.uCallbackMessage = WM_APP + 1;
+    nid.hIcon = LoadIconW(g_hInst, MAKEINTRESOURCEW(IDI_APP_ICON));
+    StringCchCopyW(nid.szTip, ARRAYSIZE(nid.szTip), L"Crosshair Overlay");
+    Shell_NotifyIconW(NIM_ADD, &nid);
+}
+
+static void RemoveTrayIcon(HWND hwnd)
+{
+    NOTIFYICONDATAW nid; ZeroMemory(&nid, sizeof(nid)); nid.cbSize = sizeof(nid);
+    nid.hWnd = hwnd; nid.uID = kTrayIconId;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+}
+
+// Opens settings, or brings the already-open window forward (never a second copy).
+static void OpenSettingsDialog()
+{
+    if (g_settingsDialogOpen) {
+        if (g_hSettingsDlg && IsWindow(g_hSettingsDlg)) {
+            if (IsIconic(g_hSettingsDlg)) ShowWindow(g_hSettingsDlg, SW_RESTORE);
+            SetForegroundWindow(GetLastActivePopup(g_hSettingsDlg));
+        }
+        return;
+    }
+    DialogBoxParamW(g_hInst, MAKEINTRESOURCEW(IDD_SETTINGS), NULL, SettingsDlgProc, 0);
+    RenderOverlay();
 }
 
 // ---------- Tray menu (fast crosshair selection) ----------
@@ -4617,16 +4784,8 @@ static void ShowTrayMenu(HWND hwnd)
         ShowWindow(g_hOverlay, g_visible ? SW_SHOW : SW_HIDE);
     }
     else if (cmd == TRAY_SETTINGS)
-    {       
-        DialogBoxParamW(
-            g_hInst,
-            MAKEINTRESOURCEW(IDD_SETTINGS),
-            NULL,   
-            SettingsDlgProc,
-            0
-        );
-
-        RenderOverlay();
+    {
+        OpenSettingsDialog();
     }
     else if (cmd == TRAY_EXIT)
     {
@@ -4641,10 +4800,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     switch (msg)
     {
     case WM_CREATE:
-        LoadSettingsFromConfig();
-        LoadAllImages();
-        ApplyWindowStyles();
-        RenderOverlay();
+        // Settings/images are loaded once in wWinMain (g_hOverlay isn't assigned yet here)
         SetTimer(hwnd, 1001, 250, NULL); // follow
         return 0;
 
@@ -4692,6 +4848,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
 
     case WM_USER + 201: // RMB down
+        if (!g_visible) return 0;
         if (g_set.rmbHideDelay > 0) {
             SetTimer(hwnd, 2001, g_set.rmbHideDelay, NULL);
         }
@@ -4702,8 +4859,11 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
     case WM_USER + 202: // RMB up
         KillTimer(hwnd, 2001);
-        ShowWindow(hwnd, SW_SHOW);
-        RenderOverlay();
+        // Only come back if the user hasn't hidden the crosshair (hotkey / tray)
+        if (g_visible) {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            RenderOverlay();
+        }
         return 0;
 
     case WM_TIMER:
@@ -4711,23 +4871,12 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             ShowWindow(hwnd, SW_HIDE);
             KillTimer(hwnd, 2001);
         }
-        else if (wParam == 1001 && g_set.followMonitor) {            
-            HWND fg = GetForegroundWindow();
-            HMONITOR mon = MonitorFromWindow(fg ? fg : GetDesktopWindow(), MONITOR_DEFAULTTOPRIMARY);
-            MONITORINFO mi{ sizeof(mi) };
-            if (GetMonitorInfoW(mon, &mi)) {
-                SetWindowPos(hwnd, HWND_TOPMOST,
-                    mi.rcMonitor.left, mi.rcMonitor.top,
-                    mi.rcMonitor.right - mi.rcMonitor.left,
-                    mi.rcMonitor.bottom - mi.rcMonitor.top,
-                    SWP_NOACTIVATE);
-            }
-            RenderOverlay();
+        else if (wParam == 1001 && g_set.followMonitor) {
+            PlaceOverlayOnMonitor(ForegroundMonitor(), true);
         }
         else if (wParam == 3003) {
             KillTimer(hwnd, 3003);
-            DialogBoxParamW(g_hInst, MAKEINTRESOURCEW(IDD_SETTINGS), NULL, SettingsDlgProc, 0);
-            RenderOverlay();
+            OpenSettingsDialog();
         }
         else if (wParam == 3004) {
             KillTimer(hwnd, 3004);
@@ -4739,16 +4888,16 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_APP + 1:
         if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU)
             ShowTrayMenu(hwnd);
-        if (lParam == WM_LBUTTONDBLCLK) {
-            DialogBoxParamW(
-                g_hInst,
-                MAKEINTRESOURCEW(IDD_SETTINGS),
-                NULL,
-                SettingsDlgProc,
-                0
-            );
-            RenderOverlay();
-        }
+        if (lParam == WM_LBUTTONDBLCLK)
+            OpenSettingsDialog();
+        return 0;
+    case WM_DISPLAYCHANGE:
+        // Resolution / layout changed: re-cover the monitor so the crosshair stays centered
+        PlaceOverlayOnMonitor(g_set.followMonitor ? ForegroundMonitor()
+            : MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY), false);
+        return 0;
+    case WM_APP_OPEN_SETTINGS:
+        OpenSettingsDialog();
         return 0;
     case WM_DESTROY:
     {
@@ -4757,19 +4906,38 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             DestroyWindow(g_hHotkeyHost);
             g_hHotkeyHost = NULL;
         }
-        NOTIFYICONDATAW nid; ZeroMemory(&nid, sizeof(nid)); nid.cbSize = sizeof(nid); nid.hWnd = hwnd; nid.uID = 1000;
-        Shell_NotifyIconW(NIM_DELETE, &nid);
+        RemoveTrayIcon(hwnd);
+        KillTimer(hwnd, 1001);
+        ReleaseOverlaySurface();
         if (g_mouseHook) { UnhookWindowsHookEx(g_mouseHook); g_mouseHook = NULL; }
         PostQuitMessage(0);
         return 0;
     }
-    default: return DefWindowProcW(hwnd, msg, wParam, lParam);
+    default:
+        // Explorer restarted → the tray icon is gone; put it back (it's the only way in)
+        if (g_msgTaskbarCreated && msg == g_msgTaskbarCreated) {
+            AddTrayIcon(hwnd);
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 }
 
 // ---------- WinMain ----------
 int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int)
 {
+    const bool devCheck = wcsstr(GetCommandLineW(), L"--ui-check") || wcsstr(GetCommandLineW(), L"--color-check");
+    // Single instance: a second launch just opens the running copy's settings
+    HANDLE hInstanceMutex = CreateMutexW(NULL, TRUE, L"Local\\CrosshairARTJ.SingleInstance");
+    if (hInstanceMutex && GetLastError() == ERROR_ALREADY_EXISTS && !devCheck) {
+        if (HWND existing = FindWindowW(L"CrosshairOverlayClass", NULL)) {
+            AllowSetForegroundWindow(ASFW_ANY);
+            PostMessageW(existing, WM_APP_OPEN_SETTINGS, 0, 0);
+        }
+        CloseHandle(hInstanceMutex);
+        return 0;
+    }
+
     InitDarkMode();
 
     g_hInst = hInstance;
@@ -4794,10 +4962,8 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int)
     CreateHotkeyHost(hInstance);
 
     // tray icon
-    NOTIFYICONDATAW nid; ZeroMemory(&nid, sizeof(nid)); nid.cbSize = sizeof(nid);
-    nid.hWnd = g_hOverlay; nid.uID = 1000; nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE; nid.uCallbackMessage = WM_APP + 1;
-    nid.hIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APP_ICON)); StringCchCopyW(nid.szTip, ARRAYSIZE(nid.szTip), L"Crosshair Overlay");
-    Shell_NotifyIconW(NIM_ADD, &nid);
+    g_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    AddTrayIcon(g_hOverlay);
 
     // mouse hook
     g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, LowLevelMouseProc, GetModuleHandleW(NULL), 0);
@@ -4817,9 +4983,10 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int)
     MSG msg; while (GetMessageW(&msg, NULL, 0, 0)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
 
     // cleanup
-    Shell_NotifyIconW(NIM_DELETE, &nid);
+    if (g_hOverlay && IsWindow(g_hOverlay)) RemoveTrayIcon(g_hOverlay);
     if (g_mouseHook) UnhookWindowsHookEx(g_mouseHook);
     for (Bitmap* b : g_images) if (b) delete b;
     GdiplusShutdown(g_gdiToken);
+    if (hInstanceMutex) CloseHandle(hInstanceMutex);
     return 0;
 }
