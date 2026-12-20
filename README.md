@@ -24,9 +24,12 @@ If Defender quarantines the file, restore it from Protection history, or allow t
 
 ## Features
 
-- Shape and PNG crosshairs (dot, cross, circle, ring, and more)
+- Shape and PNG crosshairs (dot, cross, T-style, circle, ring, and more)
+- Layers: add a center dot and a circle to any shape
+- Load your own PNG (copied to the `images` folder next to the exe)
 - Color, size, thickness, gap, opacity, outline
-- Profiles with quick switching
+- Profiles, switched from the tray menu or with a hotkey (**Next profile**, not set by default)
+- Share codes: copy a crosshair as a short `CROSS1-…` text and paste it on another PC
 - Custom hotkeys (default toggle: **Ctrl+Shift+H**)
 - Light / dark UI
 - Click-through overlay, optional follow active monitor

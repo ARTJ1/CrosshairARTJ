@@ -18,6 +18,7 @@
 #define IDD_TAB_PROFILES   304
 #define IDD_HOTKEY_CAPTURE 305
 #define IDD_COLOR_PICKER   306
+#define IDD_TAB_LAYERS     307
 
 #define IDC_COLOR_WHEEL    3200
 #define IDC_COLOR_HEX      3201
@@ -93,5 +94,34 @@
 #define IDC_PAGE_SUBTITLE       4080
 #define IDC_COLOR_TITLE         4081
 #define IDC_OUTLINE_COLOR_LBL   4082
+
+#define IDC_NAV_LAYERS          4090
+#define IDC_LOAD_PNG            4091
+#define IDC_PROFILE_NAME        4092
+#define IDC_PROFILE_ADD         4093
+#define IDC_HOTKEY_PROFILE_SET   4094
+#define IDC_HOTKEY_PROFILE_DISP  4095
+#define IDC_HOTKEY_PROFILE_CLEAR 4096
+#define IDC_SHARE_COPY          4097
+#define IDC_SHARE_PASTE         4098
+#define IDC_SHARE_STATUS        4099
+
+#define IDC_DOT_CHECK            4100
+#define IDC_DOT_OUTLINE          4101
+#define IDC_DOT_SIZE_SLIDER      4102
+#define IDC_DOT_SIZE_LABEL       4103
+#define IDC_CIRCLE_CHECK         4104
+#define IDC_CIRCLE_OUTLINE       4105
+#define IDC_CIRCLE_RADIUS_SLIDER 4106
+#define IDC_CIRCLE_RADIUS_LABEL  4107
+#define IDC_CIRCLE_THICK_SLIDER  4108
+#define IDC_CIRCLE_THICK_LABEL   4109
+#define IDC_LAYERS_NOTE          4110
+
+// Section titles (contiguous, see IsSectionId)
+#define IDC_SEC_DOT             4120
+#define IDC_SEC_CIRCLE          4121
+#define IDC_SEC_HOTKEY3         4122
+#define IDC_SEC_SHARE           4123
 
 #define IDC_TABCTRL        IDC_CONTENT_HOST

@@ -6,6 +6,7 @@
 #include <gdiplus.h>
 #include <commctrl.h>
 #include <shlwapi.h>
+#include <commdlg.h>
 #include <strsafe.h>
 #include <vector>
 #include <string>
@@ -117,7 +118,8 @@ static const UiDesignRect* FindDesignRect(HWND hwnd);
 static void StretchTabChildrenToWidth(HWND tab, int fit, int designTabW, int tabW);
 
 enum class Mode { PNG, SHAPE };
-enum class ShapeType { DOT = 0, CROSS = 1, CIRCLE = 2, RING = 3, SMALL_CROSS = 4, TSHAPE = 5 };
+enum class ShapeType { DOT = 0, CROSS = 1, CIRCLE = 2, RING = 3, SMALL_CROSS = 4, TSHAPE = 5, TSTYLE = 6 };
+static const ShapeType kLastShape = ShapeType::TSTYLE;
 
 struct Settings {
     Mode mode;
@@ -138,12 +140,31 @@ struct Settings {
     int outlineThickness;
     int offsetX;
     int offsetY;
+
+    // Extra layers drawn together with the shape (outline width/color are shared)
+    bool dotEnabled = false;
+    int dotSize = 4;            // diameter, px
+    bool dotOutline = true;
+    bool circleEnabled = false;
+    int circleRadius = 20;
+    int circleThickness = 2;
+    bool circleOutline = true;
+
+    // File name inside the "images" folder; empty = built-in image (pngIndex)
+    std::wstring customPng;
 };
+
+static bool AnyOutline(const Settings& s)
+{
+    return s.outlineEnabled ||
+        (s.mode == Mode::SHAPE && ((s.dotEnabled && s.dotOutline) || (s.circleEnabled && s.circleOutline)));
+}
 
 #pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "Comctl32.lib")
 #pragma comment(lib, "Shlwapi.lib")
 #pragma comment(lib, "Shell32.lib")
+#pragma comment(lib, "Comdlg32.lib")
 #pragma comment(lib, "Advapi32.lib")
 
 // --- Dark mode support (undocumented UxTheme) ---
@@ -217,6 +238,9 @@ static void RestoreSettingsDialogSnapshot();
 static void UpdateHotkeyLabels(HWND hProfilesDlg);
 static void DestroyBehaviorTooltip();
 static void CycleCrosshairStyle();
+static void CycleProfile();
+static void RefreshOpenSettingsTab();
+static Bitmap* LoadBitmapFromFile(const std::wstring& path);
 static INT_PTR CALLBACK HotkeyCapDlgProc(HWND dlg, UINT msg, WPARAM wParam, LPARAM lParam);
 static INT_PTR CALLBACK ColorPickerDlgProc(HWND dlg, UINT msg, WPARAM wParam, LPARAM lParam);
 static bool PickColorModern(HWND owner, COLORREF* inout);
@@ -251,7 +275,8 @@ HWND g_hOverlay = NULL;
 HWND g_hHotkeyHost = NULL;
 HHOOK g_mouseHook = NULL;
 HWND g_hCurrentTab = NULL;
-static HWND g_hSettingsTabs[3] = {};
+static const int kTabCount = 4; // 0 Appearance, 1 Behavior, 2 Profiles, 3 Layers
+static HWND g_hSettingsTabs[kTabCount] = {};
 static HWND g_hSettingsDlg = NULL;
 ULONG_PTR g_gdiToken = 0;
 bool g_visible = true;
@@ -299,9 +324,12 @@ static std::map<HWND, SliderState> g_sliders;
 static DWORD g_lastLivePreviewMs = 0;
 static bool g_livePreviewPending = false;
 static const UINT_PTR kLivePreviewTimer = 9101;
+static const UINT WM_APP_REFRESH_TAB = WM_APP + 10; // settings dialog: rebuild the current page
 
 static Settings g_settingsSnapshot;
 static UINT g_snapToggleMod = 0, g_snapToggleVk = 0, g_snapCycleMod = 0, g_snapCycleVk = 0;
+static UINT g_snapProfileMod = 0, g_snapProfileVk = 0;
+static std::wstring g_snapActiveProfile;
 
 static Settings g_set;
 
@@ -310,7 +338,7 @@ static std::vector<Bitmap*> g_images;
 static std::vector<std::wstring> g_imageNames = { L"dot", L"cross", L"circle", L"ring", L"small_cross" };
 // SHAPE mode
 static std::vector<std::wstring> g_shapeNames = {
-    L"Dot", L"Cross", L"Circle", L"Ring", L"Small Cross", L"T-shape"
+    L"Dot", L"Cross", L"Circle", L"Ring", L"Small Cross", L"Letter T", L"T-style cross (no top arm)"
 };
 
 // profiles (name -> Settings)
@@ -320,8 +348,11 @@ static std::vector<std::wstring> g_profileNames;
 static const int HK_TOGGLE = 7001;
 static const int HK_CYCLE = 7002;
 static UINT g_toggle_mod = 0, g_toggle_vk = 0;
+static const int HK_PROFILE = 7003;
 static UINT g_cycle_mod = 0, g_cycle_vk = 0;
-static bool g_toggleRegOk = true, g_cycleRegOk = true; // false = combo taken by another app
+static UINT g_profile_mod = 0, g_profile_vk = 0; // next profile; unset by default
+static std::wstring g_activeProfile;
+static bool g_toggleRegOk = true, g_cycleRegOk = true, g_profileRegOk = true; // false = combo taken by another app
 
 static COLORREF LerpColor(COLORREF a, COLORREF b, float t)
 {
@@ -356,13 +387,13 @@ static void FillRoundRectGdi(HDC hdc, const RECT& rc, int radius, COLORREF fill,
 
 static COLORREF ButtonClearColor(HWND hwnd, int id)
 {
-    if (id == IDC_NAV_APPEARANCE || id == IDC_NAV_BEHAVIOR || id == IDC_NAV_PROFILES)
+    if (id == IDC_NAV_APPEARANCE || id == IDC_NAV_LAYERS || id == IDC_NAV_BEHAVIOR || id == IDC_NAV_PROFILES)
         return kColSidebar;
     if (id == IDC_COLOR_BUTTON || id == IDC_OUTLINE_COLOR ||
         (id >= IDC_PRESET_COLOR0 && id <= IDC_PRESET_COLOR5))
         return kColSurface;
     HWND p = hwnd ? GetParent(hwnd) : NULL;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < kTabCount; ++i) {
         if (p && p == g_hSettingsTabs[i])
             return kColSurface;
     }
@@ -455,9 +486,11 @@ static LRESULT CALLBACK ComboChromeProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             SendMessageW(hwnd, CB_GETLBTEXT, sel, (LPARAM)text);
         else
             GetWindowTextW(hwnd, text, 256);
+        const bool hint = !text[0] && GetDlgCtrlID(hwnd) == IDC_PROFILE_COMBO;
+        if (hint) StringCchCopyW(text, 256, L"Choose a profile");
 
         SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, IsWindowEnabled(hwnd) ? kColText : kColMuted);
+        SetTextColor(hdc, IsWindowEnabled(hwnd) && !hint ? kColText : kColMuted);
         HFONT oldF = (HFONT)SelectObject(hdc, g_fontUi ? g_fontUi : GetStockObject(DEFAULT_GUI_FONT));
         RECT tr = rc;
         tr.left += Ui(12);
@@ -565,7 +598,22 @@ static void LoadBundledFonts()
 static bool IsOwnCheckId(int id)
 {
     return id == IDC_SHOWONSTART || id == IDC_FOLLOW || id == IDC_EDITMODE ||
-        id == IDC_RIGHTHIDE || id == IDC_OUTLINE_CHECK;
+        id == IDC_RIGHTHIDE || id == IDC_OUTLINE_CHECK ||
+        id == IDC_DOT_CHECK || id == IDC_DOT_OUTLINE || id == IDC_CIRCLE_CHECK || id == IDC_CIRCLE_OUTLINE;
+}
+
+static bool IsSectionId(int id)
+{
+    return (id >= IDC_SEC_SHAPE && id <= IDC_SEC_HOTKEY2) ||
+        (id >= IDC_SEC_DOT && id <= IDC_SEC_SHARE);
+}
+
+static bool IsValueLabelId(int id)
+{
+    return id == IDC_SIZE_LABEL || id == IDC_THICK_LABEL || id == IDC_GAP_LABEL ||
+        id == IDC_OPACITY_LABEL || id == IDC_OUTLINE_LABEL || id == IDC_RMB_DELAY_LABEL ||
+        id == IDC_HOTKEY_TOGGLE_DISP || id == IDC_HOTKEY_CYCLE_DISP || id == IDC_HOTKEY_PROFILE_DISP ||
+        id == IDC_DOT_SIZE_LABEL || id == IDC_CIRCLE_RADIUS_LABEL || id == IDC_CIRCLE_THICK_LABEL;
 }
 
 static bool GetOwnCheck(HWND h)
@@ -664,7 +712,7 @@ static void RefreshOpenUiChrome()
     if (!g_hSettingsDlg || !IsWindow(g_hSettingsDlg)) return;
     ApplySettingsWindowChrome(g_hSettingsDlg, g_uiThemeDark);
     ThemeControlTree(g_hSettingsDlg);
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < kTabCount; ++i) {
         if (g_hSettingsTabs[i] && IsWindow(g_hSettingsTabs[i])) {
             TryEnableWin11Styling(g_hSettingsTabs[i], g_uiThemeDark);
             ThemeControlTree(g_hSettingsTabs[i]);
@@ -1088,7 +1136,7 @@ static void ApplyAdaptiveSettingsLayout(HWND dlg)
     if (prevSize < prevMax) prevSize = min(prevInnerW, prevMax);
 
     // Sidebar nav — keep design-relative positions inside sidebar strip
-    const int navIds[] = { IDC_NAV_APPEARANCE, IDC_NAV_BEHAVIOR, IDC_NAV_PROFILES };
+    const int navIds[] = { IDC_NAV_APPEARANCE, IDC_NAV_LAYERS, IDC_NAV_BEHAVIOR, IDC_NAV_PROFILES };
     for (int id : navIds) {
         HWND h = GetDlgItem(dlg, id);
         const UiDesignRect* dr = FindDesignRect(h);
@@ -1565,7 +1613,7 @@ static void AttachPremiumControls(HWND root)
             const int id = GetDlgCtrlID(h);
             const bool colorSwatch = (id == IDC_COLOR_BUTTON || id == IDC_OUTLINE_COLOR ||
                 (id >= IDC_PRESET_COLOR0 && id <= IDC_PRESET_COLOR5));
-            const bool isNav = (id == IDC_NAV_APPEARANCE || id == IDC_NAV_BEHAVIOR || id == IDC_NAV_PROFILES);
+            const bool isNav = (id == IDC_NAV_APPEARANCE || id == IDC_NAV_LAYERS || id == IDC_NAV_BEHAVIOR || id == IDC_NAV_PROFILES);
             const bool isCheck = IsOwnCheckId(id);
             if (colorSwatch)
                 ApplyWindowEllipseRgn(h);
@@ -1723,7 +1771,7 @@ static void LayoutColorRail(HWND settings)
     const int sw = Ui(24);
     const int gap = Ui(8);
     const bool shapeMode = (g_set.mode == Mode::SHAPE);
-    const bool outlineOn = g_set.outlineEnabled;
+    const bool outlineOn = AnyOutline(g_set);
 
     const int cardL = pr.left;
     const int cardR = pr.right;
@@ -1784,7 +1832,7 @@ static void UpdateColorRailVisibility(HWND settings)
 {
     if (!settings) return;
     const bool shapeMode = (g_set.mode == Mode::SHAPE);
-    const bool outlineOn = g_set.outlineEnabled;
+    const bool outlineOn = AnyOutline(g_set);
 
     RECT oldCard = g_colorRailCard;
 
@@ -1864,7 +1912,8 @@ static void StyleSectionLabels(HWND hDlg)
     }
     const int secs[] = {
         IDC_SEC_SHAPE, IDC_SEC_DIMS, IDC_SEC_POS, IDC_SEC_OUTLINE,
-        IDC_SEC_THEME, IDC_SEC_OPTS, IDC_SEC_PROFILE, IDC_SEC_HOTKEY1, IDC_SEC_HOTKEY2
+        IDC_SEC_THEME, IDC_SEC_OPTS, IDC_SEC_PROFILE, IDC_SEC_HOTKEY1, IDC_SEC_HOTKEY2,
+        IDC_SEC_DOT, IDC_SEC_CIRCLE, IDC_SEC_HOTKEY3, IDC_SEC_SHARE
     };
     for (int id : secs) {
         HWND h = GetDlgItem(hDlg, id);
@@ -1878,11 +1927,8 @@ static void StyleSectionLabels(HWND hDlg)
         if (_wcsicmp(cls, L"Static") != 0) return TRUE;
         int id = GetDlgCtrlID(h);
         if (id == IDC_PAGE_TITLE || id == IDC_PAGE_SUBTITLE) return TRUE;
-        if (id >= IDC_SEC_SHAPE && id <= IDC_SEC_HOTKEY2) return TRUE;
-        if (id == IDC_SIZE_LABEL || id == IDC_THICK_LABEL || id == IDC_GAP_LABEL ||
-            id == IDC_OPACITY_LABEL || id == IDC_OUTLINE_LABEL || id == IDC_RMB_DELAY_LABEL ||
-            id == IDC_HOTKEY_TOGGLE_DISP || id == IDC_HOTKEY_CYCLE_DISP)
-            return TRUE;
+        if (IsSectionId(id)) return TRUE;
+        if (IsValueLabelId(id)) return TRUE;
         if (g_fontUiSmall) SendMessageW(h, WM_SETFONT, (WPARAM)g_fontUiSmall, TRUE);
         return TRUE;
     }, 0);
@@ -1892,6 +1938,7 @@ static void UpdateNavSelection(HWND dlg, int index)
 {
     g_settingsNav = index;
     InvalidateRect(GetDlgItem(dlg, IDC_NAV_APPEARANCE), NULL, FALSE);
+    InvalidateRect(GetDlgItem(dlg, IDC_NAV_LAYERS), NULL, FALSE);
     InvalidateRect(GetDlgItem(dlg, IDC_NAV_BEHAVIOR), NULL, FALSE);
     InvalidateRect(GetDlgItem(dlg, IDC_NAV_PROFILES), NULL, FALSE);
 }
@@ -1923,8 +1970,12 @@ static void PaintTabDecor(HWND hDlg, HDC hdc)
         hair(112);
     }
     else if (GetDlgItem(hDlg, IDC_SEC_HOTKEY1)) {
-        hair(112);
-        hair(172);
+        hair(144);
+        hair(288);
+    }
+    else if (GetDlgItem(hDlg, IDC_SEC_CIRCLE)) {
+        hair(150);
+        hair(262);
     }
 }
 
@@ -2035,11 +2086,12 @@ static void DrawOwnerButton(DRAWITEMSTRUCT* dis)
     if (!dis) return;
     EnsureUiBrushes();
     const int id = (int)dis->CtlID;
-    const bool isNav = (id == IDC_NAV_APPEARANCE || id == IDC_NAV_BEHAVIOR || id == IDC_NAV_PROFILES);
+    const bool isNav = (id == IDC_NAV_APPEARANCE || id == IDC_NAV_LAYERS || id == IDC_NAV_BEHAVIOR || id == IDC_NAV_PROFILES);
     const bool selected =
         (id == IDC_NAV_APPEARANCE && g_settingsNav == 0) ||
         (id == IDC_NAV_BEHAVIOR && g_settingsNav == 1) ||
-        (id == IDC_NAV_PROFILES && g_settingsNav == 2);
+        (id == IDC_NAV_PROFILES && g_settingsNav == 2) ||
+        (id == IDC_NAV_LAYERS && g_settingsNav == 3);
     const bool themeDarkBtn = (id == IDC_THEME_DARK);
     const bool themeLightBtn = (id == IDC_THEME_LIGHT);
     const bool themeSelected =
@@ -2047,7 +2099,7 @@ static void DrawOwnerButton(DRAWITEMSTRUCT* dis)
     const bool primary = (id == IDOK) || themeSelected;
     const bool pressed = (dis->itemState & ODS_SELECTED) != 0;
     const bool danger = (id == IDC_RESET_DEFAULTS || id == IDC_PROFILE_DELETE ||
-        id == IDC_HOTKEY_TOGGLE_CLEAR || id == IDC_HOTKEY_CYCLE_CLEAR);
+        id == IDC_HOTKEY_TOGGLE_CLEAR || id == IDC_HOTKEY_CYCLE_CLEAR || id == IDC_HOTKEY_PROFILE_CLEAR);
     const bool colorSwatch = (id == IDC_COLOR_BUTTON || id == IDC_OUTLINE_COLOR ||
         (id >= IDC_PRESET_COLOR0 && id <= IDC_PRESET_COLOR5));
 
@@ -2064,9 +2116,7 @@ static void DrawOwnerButton(DRAWITEMSTRUCT* dis)
     HBITMAP oldBmp = (HBITMAP)SelectObject(mem, bmp);
     RECT local = { 0, 0, bw, bh };
 
-    const bool isCheck =
-        (id == IDC_SHOWONSTART || id == IDC_FOLLOW || id == IDC_EDITMODE ||
-         id == IDC_RIGHTHIDE || id == IDC_OUTLINE_CHECK);
+    const bool isCheck = IsOwnCheckId(id);
 
     COLORREF clearCol = isCheck ? kColSurface : ButtonClearColor(dis->hwndItem, id);
     HBRUSH clearBr = CreateSolidBrush(clearCol);
@@ -2257,6 +2307,9 @@ static void RestoreSettingsDialogSnapshot()
     g_toggle_vk = g_snapToggleVk;
     g_cycle_mod = g_snapCycleMod;
     g_cycle_vk = g_snapCycleVk;
+    g_profile_mod = g_snapProfileMod;
+    g_profile_vk = g_snapProfileVk;
+    g_activeProfile = g_snapActiveProfile;
     if (g_uiThemeDark != g_snapThemeDark) {
         ApplyUiTheme(g_snapThemeDark);
         RefreshOpenUiChrome();
@@ -2313,6 +2366,7 @@ static void UpdateAppearanceControlEnable(HWND hDlg)
 
 // tray/menu IDs
 const int TRAY_ID_BASE = 6000;
+const int TRAY_PROFILE_BASE = 7000;
 const int TRAY_SHOW_HIDE = 5001;
 const int TRAY_SETTINGS = 5002;
 const int TRAY_EXIT = 5003;
@@ -2329,6 +2383,176 @@ static std::wstring ConfigPath()
 static std::wstring ProfilesPath()
 {
     return ExeDir() + L"\\profiles.ini";
+}
+
+// ---------- User images ----------
+// PNGs the user adds are copied into "images" next to the exe, so they keep working when the
+// original file moves and travel with the portable folder. Image choices = built-ins + these.
+static std::vector<std::wstring> g_customImages;
+static const int kMaxCustomImages = 90;
+
+static std::wstring ImagesDir() { return ExeDir() + L"\\images"; }
+
+static void RefreshCustomImages()
+{
+    g_customImages.clear();
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((ImagesDir() + L"\\*.png").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+            g_customImages.push_back(fd.cFileName);
+    } while ((int)g_customImages.size() < kMaxCustomImages && FindNextFileW(h, &fd));
+    FindClose(h);
+    std::sort(g_customImages.begin(), g_customImages.end(),
+        [](const std::wstring& a, const std::wstring& b) { return _wcsicmp(a.c_str(), b.c_str()) < 0; });
+}
+
+static int ImageChoiceCount() { return (int)(g_imageNames.size() + g_customImages.size()); }
+
+static std::wstring ImageChoiceName(int i)
+{
+    const int nb = (int)g_imageNames.size();
+    return i < nb ? g_imageNames[i] : g_customImages[i - nb];
+}
+
+static int CurrentImageChoice(const Settings& s)
+{
+    for (size_t i = 0; !s.customPng.empty() && i < g_customImages.size(); ++i)
+        if (_wcsicmp(g_customImages[i].c_str(), s.customPng.c_str()) == 0)
+            return (int)(g_imageNames.size() + i);
+    return s.pngIndex;
+}
+
+static void SelectImageChoice(Settings& s, int i)
+{
+    const int nb = (int)g_imageNames.size();
+    if (i < 0 || i >= ImageChoiceCount()) return;
+    if (i < nb) { s.pngIndex = i; s.customPng.clear(); }
+    else s.customPng = g_customImages[i - nb];
+}
+
+// Image for the current settings; falls back to the built-in one if the file is gone,
+// so the crosshair never silently disappears.
+static Bitmap* g_customBmp = NULL;
+static std::wstring g_customBmpName;
+
+static void ReleaseCustomBitmap()
+{
+    delete g_customBmp;
+    g_customBmp = NULL;
+    g_customBmpName.clear();
+}
+
+static Bitmap* ImageForSettings(const Settings& s)
+{
+    if (!s.customPng.empty()) {
+        if (g_customBmpName != s.customPng) {
+            ReleaseCustomBitmap();
+            g_customBmp = LoadBitmapFromFile(ImagesDir() + L"\\" + s.customPng);
+            g_customBmpName = s.customPng;
+        }
+        if (g_customBmp) return g_customBmp;
+    }
+    const int i = s.pngIndex;
+    return (i >= 0 && i < (int)g_images.size()) ? g_images[i] : NULL;
+}
+
+static void FillImageCombo(HWND hCombo)
+{
+    RefreshCustomImages();
+    for (int i = 0; i < ImageChoiceCount(); ++i)
+        SendMessageW(hCombo, CB_ADDSTRING, 0, (LPARAM)ImageChoiceName(i).c_str());
+    SendMessageW(hCombo, CB_SETCURSEL, CurrentImageChoice(g_set), 0);
+}
+
+// Lets the user pick a PNG, copies it into the images folder and selects it.
+static bool ImportCustomImage(HWND owner)
+{
+    wchar_t path[MAX_PATH * 4] = {};
+    OPENFILENAMEW ofn = { sizeof(ofn) };
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = L"PNG images (*.png)\0*.png\0";
+    ofn.lpstrFile = path;
+    ofn.nMaxFile = _countof(path);
+    ofn.lpstrTitle = L"Choose a crosshair image";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) return false;
+
+    auto fail = [&](const wchar_t* m) {
+        MessageBoxW(owner, m, L"Load image", MB_OK | MB_ICONWARNING);
+        return false;
+    };
+    Bitmap* probe = LoadBitmapFromFile(path);
+    if (!probe)
+        return fail(L"This file can't be used. Choose a PNG no larger than 4096 x 4096 pixels and 16 MB.");
+    const int longest = (int)max(probe->GetWidth(), probe->GetHeight());
+    delete probe;
+
+    const std::wstring dir = ImagesDir();
+    CreateDirectoryW(dir.c_str(), NULL);
+    std::wstring name = PathFindFileNameW(path);
+    if (_wcsicmp((dir + L"\\" + name).c_str(), path) != 0) {
+        RefreshCustomImages();
+        if ((int)g_customImages.size() >= kMaxCustomImages)
+            return fail(L"The images folder is full. Delete some files from it first.");
+        std::wstring stem = name.substr(0, name.size() - wcslen(PathFindExtensionW(name.c_str())));
+        if (stem.size() > 100) stem.resize(100);
+        name = stem + L".png";
+        for (int n = 2; GetFileAttributesW((dir + L"\\" + name).c_str()) != INVALID_FILE_ATTRIBUTES; ++n)
+            name = stem + L" (" + std::to_wstring(n) + L").png";
+        if (!CopyFileW(path, (dir + L"\\" + name).c_str(), TRUE))
+            return fail(L"Couldn't copy the image into the app's \"images\" folder. Is the folder read-only?");
+    }
+    g_set.mode = Mode::PNG;
+    g_set.customPng = name;
+    g_set.size = max(1, min(256, longest)); // 1:1 pixels by default
+    return true;
+}
+
+// INI files without a UTF-16 BOM are read and written in the system ANSI code page, which
+// turns e.g. Cyrillic profile names into "???". Create / convert them as UTF-16.
+static void EnsureUnicodeIni(const std::wstring& path)
+{
+    std::string raw;
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        const DWORD size = GetFileSize(h, NULL);
+        DWORD got = 0;
+        bool ok = size != INVALID_FILE_SIZE && size < 8 * 1024 * 1024;
+        if (ok && size) {
+            raw.resize(size);
+            ok = ReadFile(h, &raw[0], size, &got, NULL) && got == size;
+        }
+        CloseHandle(h);
+        if (!ok) return;
+    }
+    else if (GetLastError() != ERROR_FILE_NOT_FOUND) {
+        return;
+    }
+    if (raw.size() >= 2 && (BYTE)raw[0] == 0xFF && (BYTE)raw[1] == 0xFE) return;
+
+    UINT cp = CP_ACP;
+    size_t skip = 0;
+    if (raw.size() >= 3 && raw.compare(0, 3, "\xEF\xBB\xBF") == 0) { cp = CP_UTF8; skip = 3; }
+    std::wstring text(1, (wchar_t)0xFEFF);
+    const int len = (int)(raw.size() - skip);
+    if (len > 0) {
+        const int n = MultiByteToWideChar(cp, 0, raw.data() + skip, len, NULL, 0);
+        if (n <= 0) return;
+        text.resize(1 + n);
+        MultiByteToWideChar(cp, 0, raw.data() + skip, len, &text[1], n);
+    }
+    // Write beside the original and swap, so a failure can't lose settings
+    const std::wstring tmp = path + L".tmp";
+    h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD put = 0;
+    const DWORD bytes = (DWORD)(text.size() * sizeof(wchar_t));
+    const bool wrote = WriteFile(h, text.data(), bytes, &put, NULL) && put == bytes;
+    CloseHandle(h);
+    if (!wrote || !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
+        DeleteFileW(tmp.c_str());
 }
 
 static unsigned ReadUIntFromIni(const wchar_t* section, const wchar_t* key, unsigned def)
@@ -2433,6 +2657,9 @@ static void UpdateHotkeyLabels(HWND hProfilesDlg)
     std::wstring c = FormatHotkeyString(g_cycle_mod, g_cycle_vk);
     if (g_toggle_vk && !g_toggleRegOk) t += L"  (in use)";
     if (g_cycle_vk && !g_cycleRegOk) c += L"  (in use)";
+    std::wstring p = FormatHotkeyString(g_profile_mod, g_profile_vk);
+    if (g_profile_vk && !g_profileRegOk) p += L"  (in use)";
+    SetDlgItemTextW(hProfilesDlg, IDC_HOTKEY_PROFILE_DISP, p.c_str());
     SetDlgItemTextW(hProfilesDlg, IDC_HOTKEY_TOGGLE_DISP, t.c_str());
     SetDlgItemTextW(hProfilesDlg, IDC_HOTKEY_CYCLE_DISP, c.c_str());
 }
@@ -2450,10 +2677,12 @@ static void UnregisterOverlayHotkeys()
     if (g_hHotkeyHost) {
         UnregisterHotKey(g_hHotkeyHost, HK_TOGGLE);
         UnregisterHotKey(g_hHotkeyHost, HK_CYCLE);
+        UnregisterHotKey(g_hHotkeyHost, HK_PROFILE);
     }
     if (g_hOverlay) {
         UnregisterHotKey(g_hOverlay, HK_TOGGLE);
         UnregisterHotKey(g_hOverlay, HK_CYCLE);
+        UnregisterHotKey(g_hOverlay, HK_PROFILE);
     }
 }
 
@@ -2471,7 +2700,7 @@ static void RegisterOverlayHotkeys()
 {
     UnregisterOverlayHotkeys();
     // Prefer message-only host; fall back to overlay window if host missing.
-    g_toggleRegOk = g_cycleRegOk = true;
+    g_toggleRegOk = g_cycleRegOk = g_profileRegOk = true;
     HWND target = g_hHotkeyHost ? g_hHotkeyHost : g_hOverlay;
     if (!target) return;
     if (g_toggle_vk != 0) {
@@ -2483,6 +2712,11 @@ static void RegisterOverlayHotkeys()
         g_cycleRegOk = TryRegisterHotkey(target, HK_CYCLE, g_cycle_mod, g_cycle_vk);
         if (!g_cycleRegOk && g_hOverlay && target != g_hOverlay)
             g_cycleRegOk = TryRegisterHotkey(g_hOverlay, HK_CYCLE, g_cycle_mod, g_cycle_vk);
+    }
+    if (g_profile_vk != 0) {
+        g_profileRegOk = TryRegisterHotkey(target, HK_PROFILE, g_profile_mod, g_profile_vk);
+        if (!g_profileRegOk && g_hOverlay && target != g_hOverlay)
+            g_profileRegOk = TryRegisterHotkey(g_hOverlay, HK_PROFILE, g_profile_mod, g_profile_vk);
     }
 }
 
@@ -2499,6 +2733,9 @@ static LRESULT CALLBACK HotkeyHostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
         }
         else if (wParam == HK_CYCLE) {
             CycleCrosshairStyle();
+        }
+        else if (wParam == HK_PROFILE) {
+            CycleProfile();
         }
         return 0;
     }
@@ -2521,17 +2758,19 @@ static void CreateHotkeyHost(HINSTANCE hi)
 static void CycleCrosshairStyle()
 {
     if (g_set.mode == Mode::PNG) {
-        int n = (int)g_images.size();
+        RefreshCustomImages();
+        int n = ImageChoiceCount();
         if (n <= 0) return;
-        g_set.pngIndex = (g_set.pngIndex + 1) % n;
+        SelectImageChoice(g_set, (CurrentImageChoice(g_set) + 1) % n);
     }
     else {
         int ns = (int)g_set.shape + 1;
-        if (ns > (int)ShapeType::TSHAPE) ns = 0;
+        if (ns > (int)kLastShape) ns = 0;
         g_set.shape = (ShapeType)ns;
     }
     PersistSettingsIfAllowed();
     RenderOverlay();
+    RefreshOpenSettingsTab();
 }
 
 static LRESULT CALLBACK HotkeyCapKbProc(int nCode, WPARAM wParam, LPARAM lParam)
@@ -2647,7 +2886,7 @@ static void ClampSettings(Settings& s)
 {
     auto clampi = [](int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); };
     if (s.mode != Mode::PNG && s.mode != Mode::SHAPE) s.mode = Mode::SHAPE;
-    s.shape = (ShapeType)clampi((int)s.shape, (int)ShapeType::DOT, (int)ShapeType::TSHAPE);
+    s.shape = (ShapeType)clampi((int)s.shape, (int)ShapeType::DOT, (int)kLastShape);
     s.pngIndex = clampi(s.pngIndex, 0, max(0, (int)g_imageNames.size() - 1));
     s.size = clampi(s.size, 1, 256);
     s.thickness = clampi(s.thickness, 1, 20);
@@ -2659,10 +2898,15 @@ static void ClampSettings(Settings& s)
     s.offsetY = clampi(s.offsetY, -4096, 4096);
     s.color &= 0x00FFFFFF;
     s.outlineColor &= 0x00FFFFFF;
+    s.dotSize = clampi(s.dotSize, 1, 64);
+    s.circleRadius = clampi(s.circleRadius, 1, 128);
+    s.circleThickness = clampi(s.circleThickness, 1, 20);
+    s.customPng = PathFindFileNameW(s.customPng.c_str()); // only names inside the images folder
 }
 
 static void EnsureDefaultSettings()
 {
+    g_set = Settings{};
     g_set.offsetX = 0;
     g_set.offsetY = 0;
     g_set.mode = Mode::SHAPE;
@@ -2689,6 +2933,41 @@ static void EnsureDefaultSettings()
     g_toggle_vk = 'H';
     g_cycle_mod = MOD_CONTROL | MOD_SHIFT;
     g_cycle_vk = 'C';
+    g_profile_mod = g_profile_vk = 0;
+    g_activeProfile.clear();
+}
+
+// Layer + custom image fields, shared by config.ini and profiles.ini
+static void WriteLayerFields(const wchar_t* section, const Settings& s, const std::wstring& path)
+{
+    auto w = [&](const wchar_t* key, const std::wstring& v) {
+        WritePrivateProfileStringW(section, key, v.c_str(), path.c_str());
+    };
+    w(L"dotEnabled", s.dotEnabled ? L"1" : L"0");
+    w(L"dotSize", std::to_wstring(s.dotSize));
+    w(L"dotOutline", s.dotOutline ? L"1" : L"0");
+    w(L"circleEnabled", s.circleEnabled ? L"1" : L"0");
+    w(L"circleRadius", std::to_wstring(s.circleRadius));
+    w(L"circleThickness", std::to_wstring(s.circleThickness));
+    w(L"circleOutline", s.circleOutline ? L"1" : L"0");
+    w(L"customPng", s.customPng);
+}
+
+// Missing keys fall back to "no layers", so profiles saved by older versions look the same.
+static void ReadLayerFields(const wchar_t* section, Settings& s, const std::wstring& path)
+{
+    const Settings d{};
+    auto r = [&](const wchar_t* key, int def) { return (int)GetPrivateProfileIntW(section, key, def, path.c_str()); };
+    s.dotEnabled = r(L"dotEnabled", d.dotEnabled) != 0;
+    s.dotSize = r(L"dotSize", d.dotSize);
+    s.dotOutline = r(L"dotOutline", d.dotOutline) != 0;
+    s.circleEnabled = r(L"circleEnabled", d.circleEnabled) != 0;
+    s.circleRadius = r(L"circleRadius", d.circleRadius);
+    s.circleThickness = r(L"circleThickness", d.circleThickness);
+    s.circleOutline = r(L"circleOutline", d.circleOutline) != 0;
+    wchar_t buf[MAX_PATH] = {};
+    GetPrivateProfileStringW(section, L"customPng", L"", buf, _countof(buf), path.c_str());
+    s.customPng = buf;
 }
 
 
@@ -2731,11 +3010,16 @@ static void SaveSettingsToConfig()
     WriteStringToIni(L"General", L"rmbHideDelay", std::to_wstring(g_set.rmbHideDelay));
 
 
+    WriteLayerFields(L"General", g_set, ConfigPath());
+    WriteStringToIni(L"General", L"activeProfile", g_activeProfile);
+
     // hotkeys
     unsigned pt = ((unsigned)g_toggle_mod << 16) | (g_toggle_vk & 0xFFFFu);
     unsigned pc = ((unsigned)g_cycle_mod << 16) | (g_cycle_vk & 0xFFFFu);
     WriteStringToIni(L"Hotkeys", L"toggle", std::to_wstring(pt));
     WriteStringToIni(L"Hotkeys", L"cycle", std::to_wstring(pc));
+    WriteStringToIni(L"Hotkeys", L"nextProfile",
+        std::to_wstring(((unsigned)g_profile_mod << 16) | (g_profile_vk & 0xFFFFu)));
 
     WriteStringToIni(L"UI", L"darkTheme", g_uiThemeDark ? L"1" : L"0");
 
@@ -2744,7 +3028,8 @@ static void SaveSettingsToConfig()
 static void LoadSettingsFromConfig()
 {
     EnsureDefaultSettings();
-    CreateDirectoryW(ExeDir().c_str(), NULL);
+    EnsureUnicodeIni(ConfigPath());
+    EnsureUnicodeIni(ProfilesPath());
 
     std::wstring mode = ReadStringFromIni(L"General", L"mode", L"shape");
     g_set.mode = (mode == L"png") ? Mode::PNG : Mode::SHAPE;
@@ -2767,7 +3052,12 @@ static void LoadSettingsFromConfig()
     g_set.outlineThickness = ReadIntFromIni(L"General", L"outlineThickness", g_set.outlineThickness);
 
     g_set.rmbHideDelay = ReadIntFromIni(L"General", L"rmbHideDelay", 0);
+    ReadLayerFields(L"General", g_set, ConfigPath());
     ClampSettings(g_set);
+    g_activeProfile = ReadStringFromIni(L"General", L"activeProfile", L"");
+    const unsigned np = ReadUIntFromIni(L"Hotkeys", L"nextProfile", 0);
+    g_profile_mod = (UINT)((np >> 16) & 0xFFFF);
+    g_profile_vk = (UINT)(np & 0xFFFF);
 
 
     unsigned t = ReadUIntFromIni(L"Hotkeys", L"toggle", 0);
@@ -2829,6 +3119,7 @@ static void SaveProfile(const std::wstring& name, const Settings& s)
     WriteStringToProfiles(section.c_str(), L"outlineEnabled", s.outlineEnabled ? L"1" : L"0");
     WriteStringToProfiles(section.c_str(), L"outlineColor", std::to_wstring((int)s.outlineColor));
     WriteStringToProfiles(section.c_str(), L"outlineThickness", std::to_wstring(s.outlineThickness));
+    WriteLayerFields(section.c_str(), s, ProfilesPath());
 
     WritePrivateProfileStringW(nullptr, nullptr, nullptr, ProfilesPath().c_str());
 }
@@ -2857,59 +3148,194 @@ static Settings LoadProfile(const std::wstring& name)
     s.outlineEnabled = ReadIntFromProfiles(section.c_str(), L"outlineEnabled", s.outlineEnabled ? 1 : 0) != 0;
     s.outlineColor = (COLORREF)ReadIntFromProfiles(section.c_str(), L"outlineColor", s.outlineColor);
     s.outlineThickness = ReadIntFromProfiles(section.c_str(), L"outlineThickness", s.outlineThickness);
+    ReadLayerFields(section.c_str(), s, ProfilesPath());
 
     ClampSettings(s);
     return s;
+}
+
+static std::vector<std::wstring> ListProfiles()
+{
+    std::vector<std::wstring> out;
+    std::vector<wchar_t> buf(32768);
+    GetPrivateProfileSectionNamesW(buf.data(), (DWORD)buf.size(), ProfilesPath().c_str());
+    for (const wchar_t* p = buf.data(); *p; p += wcslen(p) + 1)
+        if (wcsncmp(p, L"profile_", 8) == 0 && p[8])
+            out.push_back(p + 8);
+    return out;
+}
+
+static int FindProfile(const std::vector<std::wstring>& list, const std::wstring& name)
+{
+    for (size_t i = 0; !name.empty() && i < list.size(); ++i)
+        if (_wcsicmp(list[i].c_str(), name.c_str()) == 0) return (int)i;
+    return -1;
 }
 
 // ---- Load list of profiles into combobox ----
 static void LoadProfileList(HWND hCombo)
 {
     if (!hCombo) return;
-
     SendMessageW(hCombo, CB_RESETCONTENT, 0, 0);
 
-   
-    HANDLE hf = CreateFileW(ProfilesPath().c_str(),
-        GENERIC_READ | GENERIC_WRITE, 0, NULL,
-        OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
-
-    const int BUFCH = 8192;
-    std::vector<wchar_t> buf(BUFCH);
-    DWORD read = GetPrivateProfileSectionNamesW(buf.data(), BUFCH, ProfilesPath().c_str());
-
-    bool anyProfiles = false;
-    wchar_t* p = buf.data();
-    while (*p) {
-        if (wcsncmp(p, L"profile_", 8) == 0) {
-            std::wstring prof = p + 8;
-            SendMessageW(hCombo, CB_ADDSTRING, 0, (LPARAM)prof.c_str());
-            anyProfiles = true;
-        }
-        p += wcslen(p) + 1;
+    if (ListProfiles().empty()) {
+        Settings d{};
+        d.mode = Mode::SHAPE;
+        d.shape = ShapeType::DOT;
+        d.color = RGB(255, 255, 255);
+        d.size = 32;
+        d.thickness = 2;
+        d.gap = 4;
+        d.opacity = 255;
+        d.outlineThickness = 2;
+        SaveProfile(L"default", d);
     }
-
-   
-    if (!anyProfiles) {
-       
-        WritePrivateProfileStringW(L"profile_default", L"mode", L"shape", ProfilesPath().c_str());
-        WritePrivateProfileStringW(L"profile_default", L"shape", L"0", ProfilesPath().c_str());
-        WritePrivateProfileStringW(L"profile_default", L"size", L"32", ProfilesPath().c_str());
-        WritePrivateProfileStringW(L"profile_default", L"thickness", L"2", ProfilesPath().c_str());
-        WritePrivateProfileStringW(L"profile_default", L"gap", L"4", ProfilesPath().c_str());
-        WritePrivateProfileStringW(L"profile_default", L"opacity", L"255", ProfilesPath().c_str());
-        WritePrivateProfileStringW(L"profile_default", L"color", L"16777215", ProfilesPath().c_str()); 
-        WritePrivateProfileStringW(L"profile_default", L"outlineEnabled", L"0", ProfilesPath().c_str());
-
-        SendMessageW(hCombo, CB_ADDSTRING, 0, (LPARAM)L"default");
-    }
-
-   
-    SendMessageW(hCombo, CB_SETCURSEL, 0, 0);
+    const std::vector<std::wstring> list = ListProfiles();
+    for (const auto& n : list)
+        SendMessageW(hCombo, CB_ADDSTRING, 0, (LPARAM)n.c_str());
+    // Nothing selected unless a profile is really active, so Save/Delete can't hit a wrong one
+    SendMessageW(hCombo, CB_SETCURSEL, (WPARAM)FindProfile(list, g_activeProfile), 0);
 }
 
+static void ApplyProfile(const std::wstring& name)
+{
+    g_set = LoadProfile(name);
+    g_activeProfile = name;
+    PersistSettingsIfAllowed();
+    ApplyWindowStyles(); // also renders
+}
 
+static void CycleProfile()
+{
+    const std::vector<std::wstring> list = ListProfiles();
+    if (list.empty()) return;
+    ApplyProfile(list[(FindProfile(list, g_activeProfile) + 1) % list.size()]);
+    RefreshOpenSettingsTab();
+}
+
+// [share-code-begin]
+// ---------- Share codes ----------
+// "CROSS1-" + base64url of 16 data bytes + CRC-16. Holds the look only (no position, no PNG).
+static const wchar_t kSharePrefix[] = L"CROSS1-";
+static const wchar_t kB64[] = L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+static const int kShareBytes = 18, kShareChars = 24;
+
+static unsigned Crc16(const BYTE* p, int n)
+{
+    unsigned crc = 0xFFFF;
+    for (int i = 0; i < n; ++i) {
+        crc ^= (unsigned)p[i] << 8;
+        for (int b = 0; b < 8; ++b)
+            crc = ((crc & 0x8000) ? (crc << 1) ^ 0x1021 : crc << 1) & 0xFFFF;
+    }
+    return crc;
+}
+
+static std::wstring EncodeShareCode(const Settings& s)
+{
+    BYTE d[kShareBytes] = {
+        (BYTE)s.shape,
+        GetRValue(s.color), GetGValue(s.color), GetBValue(s.color),
+        (BYTE)(s.size - 1), (BYTE)s.thickness, (BYTE)s.gap, (BYTE)s.opacity,
+        (BYTE)((s.outlineEnabled ? 1 : 0) | (s.dotEnabled ? 2 : 0) | (s.dotOutline ? 4 : 0) |
+               (s.circleEnabled ? 8 : 0) | (s.circleOutline ? 16 : 0)),
+        (BYTE)s.outlineThickness,
+        GetRValue(s.outlineColor), GetGValue(s.outlineColor), GetBValue(s.outlineColor),
+        (BYTE)s.dotSize, (BYTE)s.circleRadius, (BYTE)s.circleThickness
+    };
+    const unsigned crc = Crc16(d, kShareBytes - 2);
+    d[kShareBytes - 2] = (BYTE)(crc >> 8);
+    d[kShareBytes - 1] = (BYTE)crc;
+
+    std::wstring out = kSharePrefix;
+    for (int i = 0; i < kShareBytes; i += 3) {
+        const unsigned v = (d[i] << 16) | (d[i + 1] << 8) | d[i + 2];
+        for (int sh = 18; sh >= 0; sh -= 6) out += kB64[(v >> sh) & 63];
+    }
+    return out;
+}
+
+// Finds a code anywhere in `text`. `s` is changed only when the code is valid.
+static bool DecodeShareCode(const std::wstring& text, Settings& s)
+{
+    const size_t at = text.find(kSharePrefix);
+    if (at == std::wstring::npos) return false;
+    const size_t start = at + wcslen(kSharePrefix);
+    if (text.size() < start + kShareChars) return false;
+    if (text.size() > start + kShareChars && text[start + kShareChars] &&
+        wcschr(kB64, text[start + kShareChars]))
+        return false; // longer than a code: damaged or a future format
+
+    BYTE d[kShareBytes] = {};
+    for (int i = 0; i < kShareChars; i += 4) {
+        unsigned v = 0;
+        for (int k = 0; k < 4; ++k) {
+            const wchar_t ch = text[start + i + k];
+            const wchar_t* p = ch ? wcschr(kB64, ch) : nullptr;
+            if (!p) return false;
+            v = (v << 6) | (unsigned)(p - kB64);
+        }
+        const int o = i / 4 * 3;
+        d[o] = (BYTE)(v >> 16); d[o + 1] = (BYTE)(v >> 8); d[o + 2] = (BYTE)v;
+    }
+    if (Crc16(d, kShareBytes - 2) != (((unsigned)d[kShareBytes - 2] << 8) | d[kShareBytes - 1]))
+        return false;
+
+    s.mode = Mode::SHAPE;
+    s.shape = (ShapeType)d[0];
+    s.color = RGB(d[1], d[2], d[3]);
+    s.size = d[4] + 1;
+    s.thickness = d[5];
+    s.gap = d[6];
+    s.opacity = d[7];
+    s.outlineEnabled = (d[8] & 1) != 0;
+    s.dotEnabled = (d[8] & 2) != 0;
+    s.dotOutline = (d[8] & 4) != 0;
+    s.circleEnabled = (d[8] & 8) != 0;
+    s.circleOutline = (d[8] & 16) != 0;
+    s.outlineThickness = d[9];
+    s.outlineColor = RGB(d[10], d[11], d[12]);
+    s.dotSize = d[13];
+    s.circleRadius = d[14];
+    s.circleThickness = d[15];
+    ClampSettings(s);
+    return true;
+}
+// [share-code-end]
+
+static bool SetClipboardText(HWND owner, const std::wstring& t)
+{
+    if (!OpenClipboard(owner)) return false;
+    const size_t bytes = (t.size() + 1) * sizeof(wchar_t);
+    HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    bool ok = false;
+    if (h) {
+        if (void* p = GlobalLock(h)) {
+            memcpy(p, t.c_str(), bytes);
+            GlobalUnlock(h);
+            EmptyClipboard();
+            ok = SetClipboardData(CF_UNICODETEXT, h) != NULL;
+        }
+        if (!ok) GlobalFree(h);
+    }
+    CloseClipboard();
+    return ok;
+}
+
+static std::wstring GetClipboardText(HWND owner)
+{
+    std::wstring out;
+    if (!OpenClipboard(owner)) return out;
+    if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+        if (const wchar_t* p = (const wchar_t*)GlobalLock(h)) {
+            const size_t cap = min(GlobalSize(h) / sizeof(wchar_t), (SIZE_T)65536);
+            out.assign(p, wcsnlen(p, cap));
+            GlobalUnlock(h);
+        }
+    }
+    CloseClipboard();
+    return out;
+}
 
 // ---------- Resource loading ----------
 static Bitmap* LoadPNGFromResourceID(int resId)
@@ -2929,6 +3355,36 @@ static Bitmap* LoadPNGFromResourceID(int resId)
     if (CreateStreamOnHGlobal(hg, TRUE, &s) != S_OK) { GlobalFree(hg); return NULL; }
     Bitmap* bmp = Bitmap::FromStream(s);
     s->Release();
+    return bmp;
+}
+
+// PNG from disk. Read into memory first so the file isn't kept locked.
+static Bitmap* LoadBitmapFromFile(const std::wstring& path)
+{
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    std::vector<BYTE> data;
+    const DWORD size = GetFileSize(h, NULL);
+    DWORD got = 0;
+    bool ok = size != INVALID_FILE_SIZE && size > 24 && size <= 16 * 1024 * 1024;
+    if (ok) {
+        data.resize(size);
+        ok = ReadFile(h, data.data(), size, &got, NULL) && got == size;
+    }
+    CloseHandle(h);
+    static const BYTE sig[8] = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
+    if (!ok || memcmp(data.data(), sig, 8) != 0) return NULL;
+
+    // Check the header size before decoding, so a huge image can't eat the memory
+    auto be32 = [&](int o) { return ((UINT)data[o] << 24) | (data[o + 1] << 16) | (data[o + 2] << 8) | data[o + 3]; };
+    const UINT w = be32(16), hgt = be32(20);
+    if (!w || !hgt || w > 4096 || hgt > 4096) return NULL;
+
+    IStream* s = SHCreateMemStream(data.data(), size);
+    if (!s) return NULL;
+    Bitmap* bmp = Bitmap::FromStream(s);
+    s->Release();
+    if (bmp && bmp->GetLastStatus() != Ok) { delete bmp; bmp = NULL; }
     return bmp;
 }
 
@@ -2959,11 +3415,11 @@ struct PxRect { int x, y, w, h; };
 
 static int FloorDiv2(int v) { return (v >= 0) ? v / 2 : -((-v + 1) / 2); }
 
-static void FillPxRects(Graphics& g, const PxRect* rects, int n, const Settings& s)
+static void FillPxRects(Graphics& g, const PxRect* rects, int n, const Settings& s, bool outline)
 {
     g.SetSmoothingMode(SmoothingModeNone);
     g.SetPixelOffsetMode(PixelOffsetModeHalf); // pixel i covers [i, i+1] → integer rects are exact
-    if (s.outlineEnabled && s.outlineThickness > 0) {
+    if (outline && s.outlineThickness > 0) {
         SolidBrush ob(GdiplusColorFrom(s.outlineColor, 255));
         const int o = s.outlineThickness;
         for (int i = 0; i < n; ++i)
@@ -2975,7 +3431,7 @@ static void FillPxRects(Graphics& g, const PxRect* rects, int n, const Settings&
 }
 
 // Four arms around (cx, cy). armReach = center → tip, gap = empty pixels between opposite arms.
-static void DrawCrossArms(Graphics& g, int cx, int cy, int armReach, const Settings& s)
+static void DrawCrossArms(Graphics& g, int cx, int cy, int armReach, const Settings& s, bool topArm = true)
 {
     const int t = max(1, s.thickness);
     const int gap = max(0, s.gap);
@@ -2989,10 +3445,10 @@ static void DrawCrossArms(Graphics& g, int cx, int cy, int armReach, const Setti
     const PxRect r[4] = {
         { leftInner - len, c0y, len, t },
         { rightInner,      c0y, len, t },
-        { c0x, topInner - len,  t, len },
         { c0x, bottomInner,     t, len },
+        { c0x, topInner - len,  t, len },
     };
-    FillPxRects(g, r, 4, s);
+    FillPxRects(g, r, topArm ? 4 : 3, s, s.outlineEnabled);
 }
 
 static void UseCurveQuality(Graphics& g)
@@ -3037,6 +3493,10 @@ static void DrawShapeGeneric(Graphics& g, ShapeType shape, int cx, int cy, const
 
     case ShapeType::CROSS:
         DrawCrossArms(g, cx, cy, s.size / 2, s);
+        break;
+
+    case ShapeType::TSTYLE:
+        DrawCrossArms(g, cx, cy, s.size / 2, s, false);
         break;
 
     case ShapeType::SMALL_CROSS:
@@ -3090,18 +3550,59 @@ static void DrawShapeGeneric(Graphics& g, ShapeType shape, int cx, int cy, const
             { c0x + t / 2 - half, barTop, 2 * half + (t & 1), t }, // top bar
             { c0x, barTop, t, 2 * half + t },                      // stem
         };
-        FillPxRects(g, r, 2, s);
+        FillPxRects(g, r, 2, s, s.outlineEnabled);
     }
     break;
     }
+}
+
+// Pixel-grid reference stroke of a shape: extra layers share its exact center
+static int LayerRefStroke(const Settings& s)
+{
+    return s.shape == ShapeType::DOT ? 1 : max(1, s.thickness);
+}
+
+static void DrawCircleLayer(Graphics& g, int cx, int cy, const Settings& s)
+{
+    const int ref = LayerRefStroke(s);
+    const REAL fx = StrokeCenter(cx, ref), fy = StrokeCenter(cy, ref);
+    const REAL r = (REAL)s.circleRadius;
+    UseCurveQuality(g);
+    if (s.circleOutline) {
+        Pen op(GdiplusColorFrom(s.outlineColor, 255), (REAL)(s.circleThickness + 2 * s.outlineThickness));
+        g.DrawEllipse(&op, fx - r, fy - r, r * 2, r * 2);
+    }
+    Pen pen(GdiplusColorFrom(s.color, 255), (REAL)s.circleThickness);
+    g.DrawEllipse(&pen, fx - r, fy - r, r * 2, r * 2);
+}
+
+static void DrawDotLayer(Graphics& g, int cx, int cy, const Settings& s)
+{
+    const int ref = LayerRefStroke(s);
+    const int d = s.dotSize;
+    if (d <= 3) {
+        // Too small to be round: whole pixels stay sharp
+        const PxRect r = { cx - ref / 2 + FloorDiv2(ref - d), cy - ref / 2 + FloorDiv2(ref - d), d, d };
+        FillPxRects(g, &r, 1, s, s.dotOutline);
+        return;
+    }
+    const REAL fx = StrokeCenter(cx, ref), fy = StrokeCenter(cy, ref);
+    const REAL r = d * 0.5f;
+    UseCurveQuality(g);
+    if (s.dotOutline) {
+        SolidBrush ob(GdiplusColorFrom(s.outlineColor, 255));
+        const REAL ro = r + (REAL)s.outlineThickness;
+        g.FillEllipse(&ob, fx - ro, fy - ro, ro * 2, ro * 2);
+    }
+    SolidBrush br(GdiplusColorFrom(s.color, 255));
+    g.FillEllipse(&br, fx - r, fy - r, r * 2, r * 2);
 }
 
 // Draws the current crosshair (PNG or shape) fully opaque, centered at (cx, cy).
 static void DrawCrosshairOpaque(Graphics& g, int cx, int cy, const Settings& s)
 {
     if (s.mode == Mode::PNG) {
-        int idx = s.pngIndex;
-        Bitmap* src = (idx >= 0 && idx < (int)g_images.size()) ? g_images[idx] : NULL;
+        Bitmap* src = ImageForSettings(s);
         if (src && src->GetLastStatus() == Ok) {
             g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
             g.SetPixelOffsetMode(PixelOffsetModeHalf);
@@ -3113,7 +3614,9 @@ static void DrawCrosshairOpaque(Graphics& g, int cx, int cy, const Settings& s)
         }
     }
     else {
+        if (s.circleEnabled) DrawCircleLayer(g, cx, cy, s);
         DrawShapeGeneric(g, s.shape, cx, cy, s);
+        if (s.dotEnabled) DrawDotLayer(g, cx, cy, s);
     }
 }
 
@@ -3649,9 +4152,7 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
             SendMessageW(hCross, CB_SETITEMHEIGHT, 0, 28);
             SendMessageW(hCross, CB_RESETCONTENT, 0, 0);
             if (g_set.mode == Mode::PNG) {
-                for (auto& name : g_imageNames)
-                    SendMessageW(hCross, CB_ADDSTRING, 0, (LPARAM)name.c_str());
-                SendMessageW(hCross, CB_SETCURSEL, g_set.pngIndex, 0);
+                FillImageCombo(hCross);
             }
             else {
                 for (auto& name : g_shapeNames)
@@ -3721,13 +4222,33 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
             }
             StyleSectionLabels(hDlg);
         }
+        else if (dlgId == IDD_TAB_LAYERS)
+        {
+            SetOwnCheck(GetDlgItem(hDlg, IDC_DOT_CHECK), g_set.dotEnabled);
+            SetOwnCheck(GetDlgItem(hDlg, IDC_DOT_OUTLINE), g_set.dotOutline);
+            SetOwnCheck(GetDlgItem(hDlg, IDC_CIRCLE_CHECK), g_set.circleEnabled);
+            SetOwnCheck(GetDlgItem(hDlg, IDC_CIRCLE_OUTLINE), g_set.circleOutline);
+            auto slider = [&](int id, int label, int hi, int pos) {
+                SendDlgItemMessageW(hDlg, id, TBM_SETRANGE, TRUE, MAKELPARAM(1, hi));
+                SendDlgItemMessageW(hDlg, id, TBM_SETPOS, TRUE, pos);
+                SetDlgItemInt(hDlg, label, pos, FALSE);
+            };
+            slider(IDC_DOT_SIZE_SLIDER, IDC_DOT_SIZE_LABEL, 64, g_set.dotSize);
+            slider(IDC_CIRCLE_RADIUS_SLIDER, IDC_CIRCLE_RADIUS_LABEL, 128, g_set.circleRadius);
+            slider(IDC_CIRCLE_THICK_SLIDER, IDC_CIRCLE_THICK_LABEL, 20, g_set.circleThickness);
+            if (g_set.mode == Mode::PNG)
+                SetDlgItemTextW(hDlg, IDC_LAYERS_NOTE,
+                    L"Layers are drawn with shapes only. To see them, set Mode to Programmatic Shape on the Appearance page.");
+            StyleSectionLabels(hDlg);
+        }
         else if (dlgId == IDD_TAB_PROFILES)
         {
             HWND hCombo = GetDlgItem(hDlg, IDC_PROFILE_COMBO);
             SendMessageW(hCombo, CB_SETITEMHEIGHT, (WPARAM)-1, 28);
             SendMessageW(hCombo, CB_SETITEMHEIGHT, 0, 28);
             LoadProfileList(hCombo);
-            SendMessageW(hCombo, CB_SETCURSEL, 0, 0);
+            SendDlgItemMessageW(hDlg, IDC_PROFILE_NAME, EM_SETLIMITTEXT, 60, 0);
+            SendDlgItemMessageW(hDlg, IDC_PROFILE_NAME, EM_SETCUEBANNER, TRUE, (LPARAM)L"New profile name");
             UpdateHotkeyLabels(hDlg);
             StyleSectionLabels(hDlg);
         }
@@ -3754,13 +4275,10 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
         HWND hCtl = (HWND)lParam;
         SetBkMode(hdc, TRANSPARENT);
         const int cid = GetDlgCtrlID(hCtl);
-        const bool isSec = (cid >= IDC_SEC_SHAPE && cid <= IDC_SEC_HOTKEY2);
+        const bool isSec = IsSectionId(cid);
         const bool isTitle = (cid == IDC_PAGE_TITLE);
         const bool isSub = (cid == IDC_PAGE_SUBTITLE);
-        const bool isValue =
-            (cid == IDC_SIZE_LABEL || cid == IDC_THICK_LABEL || cid == IDC_GAP_LABEL ||
-             cid == IDC_OPACITY_LABEL || cid == IDC_OUTLINE_LABEL || cid == IDC_RMB_DELAY_LABEL ||
-             cid == IDC_HOTKEY_TOGGLE_DISP || cid == IDC_HOTKEY_CYCLE_DISP);
+        const bool isValue = IsValueLabelId(cid);
         if (isTitle || isSec) SetTextColor(hdc, kColText);
         else if (isSub) SetTextColor(hdc, kColMuted);
         else if (isValue) SetTextColor(hdc, kColText);
@@ -3821,9 +4339,7 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
                 HWND hCross = GetDlgItem(hDlg, IDC_CROSS_COMBO);
                 SendMessageW(hCross, CB_RESETCONTENT, 0, 0);
                 if (g_set.mode == Mode::PNG) {
-                    for (auto& name : g_imageNames)
-                        SendMessageW(hCross, CB_ADDSTRING, 0, (LPARAM)name.c_str());
-                    SendMessageW(hCross, CB_SETCURSEL, g_set.pngIndex, 0);
+                    FillImageCombo(hCross);
                 }
                 else {
                     for (auto& name : g_shapeNames)
@@ -3844,10 +4360,18 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
             }
             if (HIWORD(wParam) == CBN_SELCHANGE) {
                 int idx = (int)SendMessageW(GetDlgItem(hDlg, IDC_CROSS_COMBO), CB_GETCURSEL, 0, 0);
-                if (g_set.mode == Mode::PNG) g_set.pngIndex = idx;
+                if (idx < 0) break;
+                if (g_set.mode == Mode::PNG) SelectImageChoice(g_set, idx);
                 else g_set.shape = (ShapeType)idx;
                 RefreshSettingsPreview(hDlg);
                 RenderOverlay();
+            }
+            break;
+
+        case IDC_LOAD_PNG:
+            if (ImportCustomImage(GetAncestor(hDlg, GA_ROOT))) {
+                RenderOverlay();
+                PostMessageW(GetParent(hDlg), WM_APP_REFRESH_TAB, 0, 0);
             }
             break;
 
@@ -3940,7 +4464,27 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
             break;
         }
 
-        case IDC_OUTLINE_COLOR:   
+        case IDC_DOT_CHECK:
+        case IDC_DOT_OUTLINE:
+        case IDC_CIRCLE_CHECK:
+        case IDC_CIRCLE_OUTLINE:
+        {
+            HWND hBtn = GetDlgItem(hDlg, LOWORD(wParam));
+            const bool on = !GetOwnCheck(hBtn);
+            SetOwnCheck(hBtn, on);
+            switch (LOWORD(wParam)) {
+            case IDC_DOT_CHECK: g_set.dotEnabled = on; break;
+            case IDC_DOT_OUTLINE: g_set.dotOutline = on; break;
+            case IDC_CIRCLE_CHECK: g_set.circleEnabled = on; break;
+            case IDC_CIRCLE_OUTLINE: g_set.circleOutline = on; break;
+            }
+            if (g_hSettingsDlg) UpdateColorRailVisibility(g_hSettingsDlg);
+            RefreshSettingsPreview(hDlg);
+            RenderOverlay();
+            break;
+        }
+
+        case IDC_OUTLINE_COLOR:
         {
             if (PickColorModern(hDlg, &g_set.outlineColor)) {
                 InvalidateRect(GetDlgItem(hDlg, IDC_OUTLINE_COLOR), NULL, FALSE);
@@ -3949,31 +4493,48 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
             }
             break;
         }
-        case IDC_PROFILE_SAVE:
+        case IDC_PROFILE_SAVE: // overwrite the selected profile
         {
-            wchar_t raw[128];
-            GetProfileNameFromCombo(hDlg, raw, 128);
-            // INI section names can't hold [ ] and lose surrounding spaces
-            std::wstring nm = raw;
-            const size_t b = nm.find_first_not_of(L" \t");
-            const size_t e = nm.find_last_not_of(L" \t");
-            nm = (b == std::wstring::npos) ? L"" : nm.substr(b, e - b + 1);
-            if (nm.find_first_of(L"[]") != std::wstring::npos) {
+            wchar_t name[128];
+            GetProfileNameFromCombo(hDlg, name, 128);
+            if (!name[0]) {
                 MessageBoxW(GetAncestor(hDlg, GA_ROOT),
-                    L"Profile names can't contain [ or ].", L"Save profile", MB_OK | MB_ICONINFORMATION);
+                    L"Choose a profile to overwrite, or type a name below and press \"Save as new\".",
+                    L"Save profile", MB_OK | MB_ICONINFORMATION);
                 break;
             }
-            const wchar_t* name = nm.c_str();
-            if (wcslen(name) > 0) {
-                SaveProfile(name, g_set);
-                HWND cb = GetDlgItem(hDlg, IDC_PROFILE_COMBO);
-                LoadProfileList(cb);
-                int idx = (int)SendMessageW(cb, CB_FINDSTRINGEXACT, (WPARAM)-1, (LPARAM)name);
-                if (idx != CB_ERR)
-                    SendMessageW(cb, CB_SETCURSEL, idx, 0);
-                else
-                    SendMessageW(cb, CB_SETCURSEL, 0, 0);
+            SaveProfile(name, g_set);
+            g_activeProfile = name;
+            break;
+        }
+        case IDC_PROFILE_ADD:
+        {
+            HWND root = GetAncestor(hDlg, GA_ROOT);
+            wchar_t raw[128] = {};
+            GetDlgItemTextW(hDlg, IDC_PROFILE_NAME, raw, 128);
+            // INI section names can't hold [ ] and lose surrounding spaces
+            std::wstring name = raw;
+            const size_t first = name.find_first_not_of(L" \t");
+            const size_t last = name.find_last_not_of(L" \t");
+            name = (first == std::wstring::npos) ? L"" : name.substr(first, last - first + 1);
+            if (name.empty() || name.find_first_of(L"[]") != std::wstring::npos) {
+                MessageBoxW(root, name.empty() ? L"Type a name for the new profile first."
+                        : L"Profile names can't contain [ or ].",
+                    L"Save profile", MB_OK | MB_ICONINFORMATION);
+                SetFocus(GetDlgItem(hDlg, IDC_PROFILE_NAME));
+                break;
             }
+            if (FindProfile(ListProfiles(), name) >= 0) {
+                const std::wstring q = L"Profile \"" + name + L"\" already exists. Overwrite it?";
+                if (MessageBoxW(root, q.c_str(), L"Save profile",
+                        MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) != IDOK)
+                    break;
+            }
+            SaveProfile(name, g_set);
+            g_activeProfile = name;
+            SetDlgItemTextW(hDlg, IDC_PROFILE_NAME, L"");
+            LoadProfileList(GetDlgItem(hDlg, IDC_PROFILE_COMBO));
+            InvalidateRect(GetDlgItem(hDlg, IDC_PROFILE_COMBO), NULL, FALSE);
             break;
         }
         case IDC_PROFILE_DELETE:
@@ -3988,7 +4549,9 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
                 std::wstring section = L"profile_" + std::wstring(name);
                 WritePrivateProfileStringW(section.c_str(), NULL, NULL, ProfilesPath().c_str());
                 WritePrivateProfileStringW(NULL, NULL, NULL, ProfilesPath().c_str());
+                if (_wcsicmp(g_activeProfile.c_str(), name) == 0) g_activeProfile.clear();
                 LoadProfileList(GetDlgItem(hDlg, IDC_PROFILE_COMBO));
+                InvalidateRect(GetDlgItem(hDlg, IDC_PROFILE_COMBO), NULL, FALSE);
             }
             break;
         }
@@ -3996,46 +4559,79 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
             if (HIWORD(wParam) == CBN_DROPDOWN || HIWORD(wParam) == CBN_CLOSEUP)
                 InvalidateRect(GetDlgItem(hDlg, IDC_PROFILE_COMBO), NULL, FALSE);
             if (HIWORD(wParam) == CBN_SELCHANGE) {
-                int idx = (int)SendMessageW(GetDlgItem(hDlg, IDC_PROFILE_COMBO), CB_GETCURSEL, 0, 0);
+                wchar_t name[256] = {};
+                HWND cb = GetDlgItem(hDlg, IDC_PROFILE_COMBO);
+                const int idx = (int)SendMessageW(cb, CB_GETCURSEL, 0, 0);
                 if (idx >= 0) {
-                    wchar_t buf[256];
-                    SendMessageW(GetDlgItem(hDlg, IDC_PROFILE_COMBO), CB_GETLBTEXT, idx, (LPARAM)buf);
-                    g_set = LoadProfile(buf);
-                    ApplyWindowStyles();
-                    RenderOverlay();
-                    HWND hSettings = GetParent(hDlg);
-                    if (hSettings) {
-                        for (int i = 0; i < 3; ++i)
-                            RecreateSettingsTab(hSettings, i);
-                        SwitchTab(hSettings, g_settingsNav);
-                    }
+                    SendMessageW(cb, CB_GETLBTEXT, idx, (LPARAM)name);
+                    ApplyProfile(name);
+                    if (g_hSettingsDlg) UpdateColorRailVisibility(g_hSettingsDlg);
+                    RefreshSettingsPreview(hDlg);
                 }
+            }
+            break;
+
+        case IDC_SHARE_COPY:
+            if (g_set.mode != Mode::SHAPE) {
+                SetDlgItemTextW(hDlg, IDC_SHARE_STATUS, L"PNG crosshairs can't be shared as a code.");
+            }
+            else {
+                const std::wstring code = EncodeShareCode(g_set);
+                SetDlgItemTextW(hDlg, IDC_SHARE_STATUS, SetClipboardText(hDlg, code)
+                    ? (L"Copied: " + code).c_str() : L"Couldn't access the clipboard. Try again.");
+            }
+            break;
+        case IDC_SHARE_PASTE:
+            if (DecodeShareCode(GetClipboardText(hDlg), g_set)) {
+                g_activeProfile.clear();
+                SendDlgItemMessageW(hDlg, IDC_PROFILE_COMBO, CB_SETCURSEL, (WPARAM)-1, 0);
+                InvalidateRect(GetDlgItem(hDlg, IDC_PROFILE_COMBO), NULL, FALSE);
+                SetDlgItemTextW(hDlg, IDC_SHARE_STATUS, L"Crosshair applied. Press Save to keep it.");
+                if (g_hSettingsDlg) UpdateColorRailVisibility(g_hSettingsDlg);
+                RefreshSettingsPreview(hDlg);
+                RenderOverlay();
+            }
+            else {
+                SetDlgItemTextW(hDlg, IDC_SHARE_STATUS, L"No valid crosshair code in the clipboard.");
             }
             break;
 
         case IDC_HOTKEY_TOGGLE_SET:
         case IDC_HOTKEY_CYCLE_SET:
+        case IDC_HOTKEY_PROFILE_SET:
             if (DialogBoxParamW(g_hInst, MAKEINTRESOURCEW(IDD_HOTKEY_CAPTURE), hDlg, HotkeyCapDlgProc, 0) == IDOK) {
-                const bool isToggle = (LOWORD(wParam) == IDC_HOTKEY_TOGGLE_SET);
-                const UINT otherMod = isToggle ? g_cycle_mod : g_toggle_mod;
-                const UINT otherVk = isToggle ? g_cycle_vk : g_toggle_vk;
-                if (otherVk != 0 && otherVk == g_capture_vk && otherMod == g_capture_mod) {
-                    MessageBoxW(hDlg,
-                        isToggle ? L"That shortcut is already used for \"Cycle crosshair\"."
-                                 : L"That shortcut is already used for \"Show / hide\".",
-                        L"Hotkey", MB_OK | MB_ICONINFORMATION);
-                    break;
+                struct { int setId; UINT* mod; UINT* vk; const bool* regOk; const wchar_t* name; } keys[] = {
+                    { IDC_HOTKEY_TOGGLE_SET, &g_toggle_mod, &g_toggle_vk, &g_toggleRegOk, L"Toggle visibility" },
+                    { IDC_HOTKEY_CYCLE_SET, &g_cycle_mod, &g_cycle_vk, &g_cycleRegOk, L"Cycle style" },
+                    { IDC_HOTKEY_PROFILE_SET, &g_profile_mod, &g_profile_vk, &g_profileRegOk, L"Next profile" },
+                };
+                bool taken = false;
+                for (auto& k : keys) {
+                    if (k.setId != LOWORD(wParam) && *k.vk && *k.vk == g_capture_vk && *k.mod == g_capture_mod) {
+                        MessageBoxW(hDlg, (std::wstring(L"That shortcut is already used for \"") + k.name + L"\".").c_str(),
+                            L"Hotkey", MB_OK | MB_ICONINFORMATION);
+                        taken = true;
+                    }
                 }
-                if (isToggle) { g_toggle_mod = g_capture_mod; g_toggle_vk = g_capture_vk; }
-                else { g_cycle_mod = g_capture_mod; g_cycle_vk = g_capture_vk; }
-                RegisterOverlayHotkeys();
-                UpdateHotkeyLabels(hDlg);
-                if (isToggle ? !g_toggleRegOk : !g_cycleRegOk) {
-                    std::wstring m = FormatHotkeyString(g_capture_mod, g_capture_vk) +
-                        L" is already taken by another application, so it won't work.\n\nPick a different shortcut.";
-                    MessageBoxW(hDlg, m.c_str(), L"Hotkey", MB_OK | MB_ICONWARNING);
+                if (taken) break;
+                for (auto& k : keys) {
+                    if (k.setId != LOWORD(wParam)) continue;
+                    *k.mod = g_capture_mod;
+                    *k.vk = g_capture_vk;
+                    RegisterOverlayHotkeys();
+                    UpdateHotkeyLabels(hDlg);
+                    if (!*k.regOk) {
+                        std::wstring m = FormatHotkeyString(g_capture_mod, g_capture_vk) +
+                            L" is already taken by another application, so it won't work.\n\nPick a different shortcut.";
+                        MessageBoxW(hDlg, m.c_str(), L"Hotkey", MB_OK | MB_ICONWARNING);
+                    }
                 }
             }
+            break;
+        case IDC_HOTKEY_PROFILE_CLEAR:
+            g_profile_mod = g_profile_vk = 0;
+            RegisterOverlayHotkeys();
+            UpdateHotkeyLabels(hDlg);
             break;
         case IDC_HOTKEY_TOGGLE_CLEAR:
             g_toggle_mod = g_toggle_vk = 0;
@@ -4062,7 +4658,7 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
             {
                 HWND hParent = GetParent(hDlg);
                 if (hParent) {
-                    for (int i = 0; i < 3; ++i)
+                    for (int i = 0; i < kTabCount; ++i)
                         RecreateSettingsTab(hParent, i);
                     SwitchTab(hParent, g_settingsNav);
                 }
@@ -4095,6 +4691,18 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
         else if (hCtl == GetDlgItem(hDlg, IDC_OUTLINE_SLIDER)) {
             g_set.outlineThickness = pos;
             SetDlgItemInt(hDlg, IDC_OUTLINE_LABEL, pos, FALSE);
+        }
+        else if (hCtl == GetDlgItem(hDlg, IDC_DOT_SIZE_SLIDER)) {
+            g_set.dotSize = pos;
+            SetDlgItemInt(hDlg, IDC_DOT_SIZE_LABEL, pos, FALSE);
+        }
+        else if (hCtl == GetDlgItem(hDlg, IDC_CIRCLE_RADIUS_SLIDER)) {
+            g_set.circleRadius = pos;
+            SetDlgItemInt(hDlg, IDC_CIRCLE_RADIUS_LABEL, pos, FALSE);
+        }
+        else if (hCtl == GetDlgItem(hDlg, IDC_CIRCLE_THICK_SLIDER)) {
+            g_set.circleThickness = pos;
+            SetDlgItemInt(hDlg, IDC_CIRCLE_THICK_LABEL, pos, FALSE);
         }
         else if (hCtl == GetDlgItem(hDlg, IDC_RMB_DELAY_SLIDER)) {
             g_set.rmbHideDelay = pos;
@@ -4149,8 +4757,8 @@ static void ApplyScaledComboMetrics(HWND hDlg)
 
 static void RecreateSettingsTab(HWND parent, int index)
 {
-    if (!parent || index < 0 || index > 2) return;
-    const int dlgIds[3] = { IDD_TAB_APPEARANCE, IDD_TAB_BEHAVIOR, IDD_TAB_PROFILES };
+    if (!parent || index < 0 || index >= kTabCount) return;
+    const int dlgIds[kTabCount] = { IDD_TAB_APPEARANCE, IDD_TAB_BEHAVIOR, IDD_TAB_PROFILES, IDD_TAB_LAYERS };
     if (g_hSettingsTabs[index]) {
         if (g_hCurrentTab == g_hSettingsTabs[index])
             g_hCurrentTab = NULL;
@@ -4202,7 +4810,7 @@ static void RecreateSettingsTab(HWND parent, int index)
 static void EnsureSettingsTabs(HWND parent)
 {
     // Only the active tab exists — prevents stacked-text bleed from sibling pages
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < kTabCount; ++i) {
         if (i == g_settingsNav) {
             if (!g_hSettingsTabs[i])
                 RecreateSettingsTab(parent, i);
@@ -4221,11 +4829,11 @@ static void EnsureSettingsTabs(HWND parent)
 
 static void SwitchTab(HWND hParent, int tabIndex)
 {
-    if (!hParent || tabIndex < 0 || tabIndex > 2) return;
+    if (!hParent || tabIndex < 0 || tabIndex >= kTabCount) return;
     DestroyBehaviorTooltip();
     g_settingsNav = tabIndex;
 
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < kTabCount; ++i) {
         if (i == tabIndex) continue;
         if (g_hSettingsTabs[i]) {
             if (g_hCurrentTab == g_hSettingsTabs[i])
@@ -4243,15 +4851,25 @@ static void SwitchTab(HWND hParent, int tabIndex)
         ShowWindow(g_hCurrentTab, SW_SHOW);
         InvalidateRect(g_hCurrentTab, NULL, TRUE);
     }
+    // Creating the page re-applies template positions to the shell: lay the color card out again
+    UpdateColorRailVisibility(hParent);
 
     HWND hPreview = GetDlgItem(hParent, IDC_PREVIEW);
     if (hPreview)
         InvalidateRect(hPreview, NULL, FALSE);
 }
 
+// The crosshair was changed from outside the page (hotkey, tray): show the new values.
+// Posted, because the page must not be destroyed while one of its handlers is running.
+static void RefreshOpenSettingsTab()
+{
+    if (g_settingsDialogOpen && g_hSettingsDlg)
+        PostMessageW(g_hSettingsDlg, WM_APP_REFRESH_TAB, 0, 0);
+}
+
 static void DestroySettingsTabs()
 {
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < kTabCount; ++i) {
         if (g_hSettingsTabs[i]) {
             ForgetDesignSubtree(g_hSettingsTabs[i]);
             DestroyWindow(g_hSettingsTabs[i]);
@@ -4282,6 +4900,9 @@ static INT_PTR CALLBACK SettingsDlgProc(HWND dlg, UINT msg, WPARAM wParam, LPARA
         g_snapToggleVk = g_toggle_vk;
         g_snapCycleMod = g_cycle_mod;
         g_snapCycleVk = g_cycle_vk;
+        g_snapProfileMod = g_profile_mod;
+        g_snapProfileVk = g_profile_vk;
+        g_snapActiveProfile = g_activeProfile;
 
         // Template size by default (readable); user can resize — content scales with the window
         InitSettingsUiScale(dlg);
@@ -4320,6 +4941,14 @@ static INT_PTR CALLBACK SettingsDlgProc(HWND dlg, UINT msg, WPARAM wParam, LPARA
         }
         return TRUE;
     }
+
+    case WM_APP_REFRESH_TAB:
+        // Not while a modal child (color picker, message box) is up over the page
+        if (IsWindowEnabled(dlg)) {
+            SwitchTab(dlg, g_settingsNav);
+            UpdateColorRailVisibility(dlg);
+        }
+        return TRUE;
 
     case WM_GETMINMAXINFO:
     {
@@ -4456,6 +5085,9 @@ static INT_PTR CALLBACK SettingsDlgProc(HWND dlg, UINT msg, WPARAM wParam, LPARA
         case IDC_NAV_PROFILES:
             SwitchTab(dlg, 2);
             return TRUE;
+        case IDC_NAV_LAYERS:
+            SwitchTab(dlg, 3);
+            return TRUE;
         case IDC_COLOR_BUTTON:
         {
             if (PickColorModern(dlg, &g_set.color)) {
@@ -4499,6 +5131,11 @@ static INT_PTR CALLBACK SettingsDlgProc(HWND dlg, UINT msg, WPARAM wParam, LPARA
             return TRUE;
         }
         case IDOK:
+            // Enter in the profile name box saves the profile, not the whole dialog
+            if (g_hCurrentTab && GetFocus() && GetFocus() == GetDlgItem(g_hCurrentTab, IDC_PROFILE_NAME)) {
+                SendMessageW(g_hCurrentTab, WM_COMMAND, MAKEWPARAM(IDC_PROFILE_ADD, BN_CLICKED), 0);
+                return TRUE;
+            }
             g_settingsDialogOpen = false;
             DestroySettingsTabs();
             SaveSettingsToConfig();
@@ -4736,11 +5373,12 @@ static void ShowTrayMenu(HWND hwnd)
     HMENU hMenu = CreatePopupMenu();
     HMENU hSub = CreatePopupMenu();
     if (g_set.mode == Mode::PNG) {
-        for (int i = 0; i < (int)g_imageNames.size(); ++i)
+        RefreshCustomImages();
+        for (int i = 0; i < ImageChoiceCount(); ++i)
         {
             UINT flags = MF_STRING;
-            if (i == g_set.pngIndex) flags |= MF_CHECKED;
-            InsertMenuW(hSub, -1, flags, TRAY_ID_BASE + i, g_imageNames[i].c_str());
+            if (i == CurrentImageChoice(g_set)) flags |= MF_CHECKED;
+            InsertMenuW(hSub, -1, flags, TRAY_ID_BASE + i, ImageChoiceName(i).c_str());
         }
     }
     else {
@@ -4752,6 +5390,18 @@ static void ShowTrayMenu(HWND hwnd)
         }
     }
     InsertMenuW(hMenu, -1, MF_POPUP, (UINT_PTR)hSub, L"Crosshair");
+    const std::vector<std::wstring> profiles = ListProfiles();
+    if (!profiles.empty()) {
+        HMENU hProf = CreatePopupMenu(); // destroyed together with hMenu
+        const int active = FindProfile(profiles, g_activeProfile);
+        for (int i = 0; i < (int)profiles.size() && i < 1000; ++i) {
+            std::wstring label;
+            for (wchar_t ch : profiles[i]) { label += ch; if (ch == L'&') label += L'&'; }
+            InsertMenuW(hProf, -1, MF_BYPOSITION | MF_STRING | (i == active ? MF_CHECKED : 0),
+                TRAY_PROFILE_BASE + i, label.c_str());
+        }
+        InsertMenuW(hMenu, -1, MF_BYPOSITION | MF_POPUP, (UINT_PTR)hProf, L"Profiles");
+    }
     InsertMenuW(hMenu, -1, MF_SEPARATOR, 0, NULL);
     InsertMenuW(hMenu, -1, MF_BYPOSITION | MF_STRING, TRAY_SHOW_HIDE,
         g_visible ? L"Hide Overlay" : L"Show Overlay");
@@ -4761,15 +5411,15 @@ static void ShowTrayMenu(HWND hwnd)
     SetForegroundWindow(hwnd);
     int cmd = TrackPopupMenu(hMenu, TPM_RIGHTBUTTON | TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, NULL);
 
-    DestroyMenu(hSub);
-    DestroyMenu(hMenu);
+    DestroyMenu(hMenu); // submenus go with it
 
-    if (cmd >= TRAY_ID_BASE && cmd < TRAY_ID_BASE + (int)g_imageNames.size())
+    if (cmd >= TRAY_ID_BASE && cmd < TRAY_ID_BASE + ImageChoiceCount())
     {
         g_set.mode = Mode::PNG;
-        g_set.pngIndex = cmd - TRAY_ID_BASE;
+        SelectImageChoice(g_set, cmd - TRAY_ID_BASE);
         PersistSettingsIfAllowed();
         RenderOverlay();
+        RefreshOpenSettingsTab();
     }
     else if (cmd >= TRAY_ID_BASE + 100 && cmd < TRAY_ID_BASE + 100 + (int)g_shapeNames.size())
     {
@@ -4777,6 +5427,12 @@ static void ShowTrayMenu(HWND hwnd)
         g_set.shape = (ShapeType)(cmd - TRAY_ID_BASE - 100);
         PersistSettingsIfAllowed();
         RenderOverlay();
+        RefreshOpenSettingsTab();
+    }
+    else if (cmd >= TRAY_PROFILE_BASE && cmd < TRAY_PROFILE_BASE + (int)profiles.size())
+    {
+        ApplyProfile(profiles[cmd - TRAY_PROFILE_BASE]);
+        RefreshOpenSettingsTab();
     }
     else if (cmd == TRAY_SHOW_HIDE)
     {
@@ -4812,6 +5468,9 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         else if (wParam == HK_CYCLE) {
             CycleCrosshairStyle();
+        }
+        else if (wParam == HK_PROFILE) {
+            CycleProfile();
         }
         return 0;
 
@@ -4986,6 +5645,7 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int)
     if (g_hOverlay && IsWindow(g_hOverlay)) RemoveTrayIcon(g_hOverlay);
     if (g_mouseHook) UnhookWindowsHookEx(g_mouseHook);
     for (Bitmap* b : g_images) if (b) delete b;
+    ReleaseCustomBitmap();
     GdiplusShutdown(g_gdiToken);
     if (hInstanceMutex) CloseHandle(hInstanceMutex);
     return 0;
