@@ -31,7 +31,11 @@ If Defender quarantines the file, restore it from Protection history, or allow t
 - Profiles, switched from the tray menu or with a hotkey (**Next profile**, not set by default)
 - Share codes: copy a crosshair as a short `CROSS1-…` text and paste it on another PC
 - Custom hotkeys (default toggle: **Ctrl+Shift+H**)
-- Light / dark UI
+- Single-key hotkeys: F1–F12, Insert, Home, numpad and similar keys work without Ctrl/Alt/Shift
+- Exact values: type a number, or use the mouse wheel and arrow keys
+- Preview at real size (1:1) or zoomed to fit, on a dark or bright background
+- Start with Windows (off by default)
+- English and Russian interface, light / dark theme
 - Click-through overlay, optional follow active monitor
 
 ## Build from source

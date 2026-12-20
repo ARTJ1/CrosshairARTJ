@@ -13,6 +13,7 @@
 #include <fstream>
 #include <map>
 #include <cmath>
+#include <initializer_list>
 #include <algorithm>
 #include <uxtheme.h>
 #pragma comment(lib, "uxtheme.lib")
@@ -156,8 +157,9 @@ struct Settings {
 
 static bool AnyOutline(const Settings& s)
 {
-    return s.outlineEnabled ||
-        (s.mode == Mode::SHAPE && ((s.dotEnabled && s.dotOutline) || (s.circleEnabled && s.circleOutline)));
+    // PNG images are drawn as they are
+    return s.mode == Mode::SHAPE && (s.outlineEnabled ||
+        (s.dotEnabled && s.dotOutline) || (s.circleEnabled && s.circleOutline));
 }
 
 #pragma comment(lib, "gdiplus.lib")
@@ -314,6 +316,7 @@ static std::map<HWND, BtnAnimState> g_btnAnim;
 
 struct SliderState {
     int minv = 0, maxv = 100, pos = 0;
+    int wheel = 0;
     bool dragging = false;
     bool hover = false;
     float hoverAnim = 0.f;
@@ -332,6 +335,212 @@ static UINT g_snapProfileMod = 0, g_snapProfileVk = 0;
 static std::wstring g_snapActiveProfile;
 
 static Settings g_set;
+
+// One row per slider: its number box, range, and the setting behind it
+struct SliderDef {
+    int slider, edit, lo, hi;
+    int (*get)(const Settings&);
+    void (*set)(Settings&, int);
+};
+static const SliderDef kSliders[] = {
+    { IDC_SIZE_SLIDER, IDC_SIZE_LABEL, 1, 256,
+        [](const Settings& s) { return s.size; }, [](Settings& s, int v) { s.size = v; } },
+    { IDC_THICK_SLIDER, IDC_THICK_LABEL, 1, 20,
+        [](const Settings& s) { return s.thickness; }, [](Settings& s, int v) { s.thickness = v; } },
+    { IDC_GAP_SLIDER, IDC_GAP_LABEL, 0, 50,
+        [](const Settings& s) { return s.gap; }, [](Settings& s, int v) { s.gap = v; } },
+    // Shown as percent, stored as 0-255
+    { IDC_OPACITY_SLIDER, IDC_OPACITY_LABEL, 0, 100,
+        [](const Settings& s) { return (s.opacity * 100 + 127) / 255; },
+        [](Settings& s, int v) { s.opacity = (v * 255 + 50) / 100; } },
+    { IDC_OUTLINE_SLIDER, IDC_OUTLINE_LABEL, 1, 20,
+        [](const Settings& s) { return s.outlineThickness; }, [](Settings& s, int v) { s.outlineThickness = v; } },
+    { IDC_DOT_SIZE_SLIDER, IDC_DOT_SIZE_LABEL, 1, 64,
+        [](const Settings& s) { return s.dotSize; }, [](Settings& s, int v) { s.dotSize = v; } },
+    { IDC_CIRCLE_RADIUS_SLIDER, IDC_CIRCLE_RADIUS_LABEL, 1, 128,
+        [](const Settings& s) { return s.circleRadius; }, [](Settings& s, int v) { s.circleRadius = v; } },
+    { IDC_CIRCLE_THICK_SLIDER, IDC_CIRCLE_THICK_LABEL, 1, 20,
+        [](const Settings& s) { return s.circleThickness; }, [](Settings& s, int v) { s.circleThickness = v; } },
+    { IDC_RMB_DELAY_SLIDER, IDC_RMB_DELAY_LABEL, 0, 2000,
+        [](const Settings& s) { return s.rmbHideDelay; }, [](Settings& s, int v) { s.rmbHideDelay = v; } },
+};
+
+static const SliderDef* FindSliderDef(int id) // by slider or number box id
+{
+    for (const auto& d : kSliders)
+        if (d.slider == id || d.edit == id) return &d;
+    return nullptr;
+}
+
+static bool ShapeUsesThickness(ShapeType s) { return s != ShapeType::DOT; }
+static bool ShapeUsesGap(ShapeType s)
+{
+    return s == ShapeType::CROSS || s == ShapeType::SMALL_CROSS || s == ShapeType::TSTYLE;
+}
+
+// Preview options (view only, not part of the crosshair)
+static bool g_previewFit = false;   // false = real pixels
+static bool g_previewLight = false;
+static bool g_autostart = false;    // pending checkbox state; applied on Save
+
+// ---------- Interface language ----------
+static bool g_langRu = false, g_snapLangRu = false;
+
+static const struct { const wchar_t* en; const wchar_t* ru; } kStrings[] = {
+    { L"Appearance", L"Внешний вид" },
+    { L"Layers", L"Слои" },
+    { L"Behavior", L"Поведение" },
+    { L"Profiles", L"Профили" },
+    { L"PREVIEW", L"ПРОСМОТР" },
+    { L"Fit", L"Весь" },
+    { L"Bright", L"Светлый" },
+    { L"Color", L"Цвет" },
+    { L"Outline color", L"Цвет обводки" },
+    { L"Changes apply live. Save to keep them. Fine steps: mouse wheel or arrow keys.", L"Изменения видны сразу. Нажмите «Сохранить», чтобы оставить их. Точно: колесо мыши или стрелки." },
+    { L"Save", L"Сохранить" },
+    { L"Cancel", L"Отмена" },
+    { L"Shape, size and color of your crosshair.", L"Форма, размер и цвет прицела." },
+    { L"Shape", L"Форма" },
+    { L"Mode", L"Режим" },
+    { L"Style", L"Вид" },
+    { L"Dimensions", L"Размеры" },
+    { L"Size", L"Размер" },
+    { L"Thickness", L"Толщина" },
+    { L"Gap", L"Зазор" },
+    { L"Opacity, %", L"Непрозрачность, %" },
+    { L"Position", L"Положение" },
+    { L"Outline", L"Обводка" },
+    { L"On", L"Вкл" },
+    { L"Width", L"Ширина" },
+    { L"Load your own PNG...", L"Загрузить свой PNG..." },
+    { L"Copied into the images folder next to the app.", L"Копируется в папку images рядом с программой." },
+    { L"Combine any shape with a center dot and a circle.", L"Добавьте к любой форме точку в центре и круг." },
+    { L"Center dot", L"Точка в центре" },
+    { L"Show center dot", L"Показывать точку" },
+    { L"Circle", L"Круг" },
+    { L"Show circle", L"Показывать круг" },
+    { L"Radius", L"Радиус" },
+    { L"Layers share the crosshair's color, opacity, outline color and outline width.", L"Цвет, непрозрачность, цвет и ширина обводки у слоёв общие с прицелом." },
+    { L"Startup, monitors, edit mode and hide rules.", L"Запуск, мониторы, перемещение и скрытие." },
+    { L"Theme", L"Тема" },
+    { L"Dark", L"Тёмная" },
+    { L"Light", L"Светлая" },
+    { L"Language", L"Язык" },
+    { L"Options", L"Параметры" },
+    { L"Start with Windows", L"Запускать вместе с Windows" },
+    { L"Show overlay when the app starts", L"Показывать прицел при запуске программы" },
+    { L"Follow the active monitor", L"Следовать за активным монитором" },
+    { L"Edit mode (drag overlay to move)", L"Режим перемещения (тащите прицел мышью)" },
+    { L"Hide while right mouse button is held", L"Скрывать, пока зажата правая кнопка мыши" },
+    { L"RMB hide delay (ms)", L"Задержка скрытия (мс)" },
+    { L"Reset all settings", L"Сбросить все настройки" },
+    { L"Profiles && hotkeys", L"Профили и горячие клавиши" },
+    { L"Save looks and bind global shortcuts.", L"Сохраняйте прицелы и назначайте клавиши." },
+    { L"Profile", L"Профиль" },
+    { L"Delete", L"Удалить" },
+    { L"Save as new", L"Сохранить как новый" },
+    { L"Toggle visibility", L"Показать / скрыть" },
+    { L"Cycle style", L"Сменить вид" },
+    { L"Next profile", L"Следующий профиль" },
+    { L"Set", L"Задать" },
+    { L"Clear", L"Сброс" },
+    { L"Share", L"Поделиться" },
+    { L"Copy code", L"Копировать код" },
+    { L"Paste code", L"Вставить код" },
+    { L"Codes hold the shape, colors and layers, not the position.", L"Код хранит форму, цвета и слои, но не положение." },
+    { L"Defaults: Ctrl+Shift+H toggle · Ctrl+Shift+C cycle", L"По умолчанию: Ctrl+Shift+H показать / скрыть, Ctrl+Shift+C сменить вид" },
+    { L"Assign hotkey", L"Горячая клавиша" },
+    { L"Press F1-F12, Insert or a numpad key, or any key with Ctrl / Alt / Shift / Win.", L"Нажмите F1-F12, Insert, клавишу цифрового блока или любую клавишу с Ctrl / Alt / Shift / Win." },
+    { L"Esc cancels.", L"Esc — отмена." },
+    { L"Pick color", L"Выбор цвета" },
+    { L"New", L"Новый" },
+    { L"Current", L"Текущий" },
+    { L"Drag the ring for hue, square for tone.", L"Кольцо — оттенок, квадрат — тон." },
+    { L"Dot", L"Точка" },
+    { L"Cross", L"Крест" },
+    { L"Ring", L"Кольцо из дуг" },
+    { L"Small Cross", L"Малый крест" },
+    { L"Letter T", L"Буква T" },
+    { L"T-style cross (no top arm)", L"T-образный крест (без верхней линии)" },
+    { L"dot", L"точка" },
+    { L"cross", L"крест" },
+    { L"circle", L"круг" },
+    { L"ring", L"кольцо" },
+    { L"small_cross", L"малый крест" },
+    { L"Choose a profile", L"Выберите профиль" },
+    { L"Choose a crosshair image", L"Выберите изображение прицела" },
+    { L"Load image", L"Загрузка изображения" },
+    { L"This file can't be used. Choose a PNG no larger than 4096 x 4096 pixels and 16 MB.", L"Этот файл не подходит. Выберите PNG не больше 4096 x 4096 пикселей и 16 МБ." },
+    { L"The images folder is full. Delete some files from it first.", L"Папка images заполнена. Сначала удалите из неё часть файлов." },
+    { L"Couldn't copy the image into the app's \"images\" folder. Is the folder read-only?", L"Не удалось скопировать изображение в папку images. Возможно, запись в неё запрещена." },
+    { L"Could not start hotkey capture.", L"Не удалось начать назначение клавиши." },
+    { L"Hotkey", L"Горячая клавиша" },
+    { L"This key needs Ctrl, Alt, Shift or Win. F1-F12, Insert, Home, End, Page Up, Page Down, Pause and the numpad also work on their own.", L"Эту клавишу можно назначить только вместе с Ctrl, Alt, Shift или Win. Без них работают F1-F12, Insert, Home, End, Page Up, Page Down, Pause и цифровой блок." },
+    { L"PNG Image", L"Изображение PNG" },
+    { L"Programmatic Shape", L"Фигура" },
+    { L"Launch the app when you sign in. Applied when you press Save.", L"Запускать программу при входе в Windows. Применяется после нажатия «Сохранить»." },
+    { L"Show the crosshair when the app starts.", L"Показывать прицел сразу после запуска программы." },
+    { L"Move the overlay to the monitor that contains the active window.", L"Переносить прицел на монитор с активным окном." },
+    { L"Turn off click-through so you can drag the overlay.", L"Прицел перестаёт пропускать клики, и его можно перетащить." },
+    { L"Hide the crosshair while the right mouse button is held.", L"Скрывать прицел, пока зажата правая кнопка мыши." },
+    { L"Delay in milliseconds before hiding after RMB press.", L"Через сколько миллисекунд после нажатия скрывать прицел." },
+    { L"Layers are drawn with shapes only. To see them, set Mode to Programmatic Shape on the Appearance page.", L"Слои рисуются только с фигурами. Чтобы увидеть их, выберите режим «Фигура» на странице «Внешний вид»." },
+    { L"New profile name", L"Имя нового профиля" },
+    { L"Choose a profile to overwrite, or type a name below and press \"Save as new\".", L"Выберите профиль для перезаписи или введите имя ниже и нажмите «Сохранить как новый»." },
+    { L"Save profile", L"Сохранение профиля" },
+    { L"Type a name for the new profile first.", L"Сначала введите имя нового профиля." },
+    { L"Profile names can't contain [ or ].", L"В имени профиля нельзя использовать [ и ]." },
+    { L"Profile \"", L"Профиль \"" },
+    { L"\" already exists. Overwrite it?", L"\" уже есть. Перезаписать?" },
+    { L"Delete profile \"", L"Удалить профиль \"" },
+    { L"\"?\n\nThis can't be undone.", L"\"?\n\nОтменить это нельзя." },
+    { L"Delete profile", L"Удаление профиля" },
+    { L"PNG crosshairs can't be shared as a code.", L"PNG-прицелом нельзя поделиться с помощью кода." },
+    { L"Copied: ", L"Скопировано: " },
+    { L"Couldn't access the clipboard. Try again.", L"Буфер обмена недоступен. Попробуйте ещё раз." },
+    { L"Crosshair applied. Press Save to keep it.", L"Прицел применён. Нажмите «Сохранить», чтобы оставить его." },
+    { L"No valid crosshair code in the clipboard.", L"В буфере обмена нет правильного кода прицела." },
+    { L"That shortcut is already used for \"", L"Это сочетание уже назначено: \"" },
+    { L" is already taken by another application, so it won't work.\n\nPick a different shortcut.", L" уже занято другой программой и работать не будет.\n\nВыберите другое сочетание." },
+    { L"Reset the crosshair, behavior and hotkeys to defaults?\n\nPress Save to keep the reset, or Cancel to undo it.", L"Сбросить прицел, поведение и горячие клавиши?\n\nНажмите «Сохранить», чтобы оставить сброс, или «Отмена», чтобы вернуть всё назад." },
+    { L"Reset to defaults", L"Сброс настроек" },
+    { L"Couldn't change the \"Start with Windows\" setting.", L"Не удалось изменить автозапуск вместе с Windows." },
+    { L"(not set)", L"(не задано)" },
+    { L"  (in use)", L"  (занято)" },
+    { L"Hide Overlay", L"Скрыть прицел" },
+    { L"Show Overlay", L"Показать прицел" },
+    { L"Settings", L"Настройки" },
+    { L"Exit", L"Выход" },
+    { L"Crosshair", L"Прицел" },
+};
+
+// English text -> current language. Unknown text is returned unchanged.
+static const wchar_t* Tr(const wchar_t* en)
+{
+    if (g_langRu)
+        for (const auto& s : kStrings)
+            if (wcscmp(s.en, en) == 0) return s.ru;
+    return en;
+}
+
+// Translates a dialog's title, labels and buttons in place, from either language.
+static void TranslateTree(HWND root)
+{
+    auto one = [](HWND h, LPARAM) -> BOOL {
+        wchar_t cls[32] = {}, text[256] = {};
+        GetClassNameW(h, cls, 32);
+        if (_wcsicmp(cls, L"Static") && _wcsicmp(cls, L"Button") && wcscmp(cls, L"#32770")) return TRUE;
+        if (!GetWindowTextW(h, text, 256)) return TRUE;
+        for (const auto& s : kStrings) {
+            if (wcscmp(s.en, text) && wcscmp(s.ru, text)) continue;
+            if (wcscmp(g_langRu ? s.ru : s.en, text)) SetWindowTextW(h, g_langRu ? s.ru : s.en);
+            break;
+        }
+        return TRUE;
+    };
+    one(root, 0);
+    EnumChildWindows(root, one, 0);
+}
 
 // built images loaded from resources
 static std::vector<Bitmap*> g_images;
@@ -392,6 +601,8 @@ static COLORREF ButtonClearColor(HWND hwnd, int id)
     if (id == IDC_COLOR_BUTTON || id == IDC_OUTLINE_COLOR ||
         (id >= IDC_PRESET_COLOR0 && id <= IDC_PRESET_COLOR5))
         return kColSurface;
+    if (id == IDC_PREVIEW_ACTUAL || id == IDC_PREVIEW_FIT || id == IDC_PREVIEW_BG)
+        return kColBg;
     HWND p = hwnd ? GetParent(hwnd) : NULL;
     for (int i = 0; i < kTabCount; ++i) {
         if (p && p == g_hSettingsTabs[i])
@@ -487,7 +698,7 @@ static LRESULT CALLBACK ComboChromeProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         else
             GetWindowTextW(hwnd, text, 256);
         const bool hint = !text[0] && GetDlgCtrlID(hwnd) == IDC_PROFILE_COMBO;
-        if (hint) StringCchCopyW(text, 256, L"Choose a profile");
+        if (hint) StringCchCopyW(text, 256, Tr(L"Choose a profile"));
 
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, IsWindowEnabled(hwnd) && !hint ? kColText : kColMuted);
@@ -598,14 +809,14 @@ static void LoadBundledFonts()
 static bool IsOwnCheckId(int id)
 {
     return id == IDC_SHOWONSTART || id == IDC_FOLLOW || id == IDC_EDITMODE ||
-        id == IDC_RIGHTHIDE || id == IDC_OUTLINE_CHECK ||
+        id == IDC_RIGHTHIDE || id == IDC_OUTLINE_CHECK || id == IDC_AUTOSTART ||
         id == IDC_DOT_CHECK || id == IDC_DOT_OUTLINE || id == IDC_CIRCLE_CHECK || id == IDC_CIRCLE_OUTLINE;
 }
 
 static bool IsSectionId(int id)
 {
     return (id >= IDC_SEC_SHAPE && id <= IDC_SEC_HOTKEY2) ||
-        (id >= IDC_SEC_DOT && id <= IDC_SEC_SHARE);
+        (id >= IDC_SEC_DOT && id <= IDC_SEC_LANG);
 }
 
 static bool IsValueLabelId(int id)
@@ -1023,7 +1234,8 @@ static void StretchTabChildrenToWidth(HWND tab, int fit, int designTabW, int tab
     const int scaledTabW = max(1, MulDiv(designTabW, fit, 1000));
     const int margin = MulDiv(16, fit, 1000);
     const int oldInner = max(1, scaledTabW - 2 * margin);
-    const int newInner = max(1, tabW - 2 * margin);
+    // Very wide windows: keep rows readable instead of stretching them across the screen
+    const int newInner = min(max(1, tabW - 2 * margin), MulDiv(oldInner, 17, 10));
     for (const auto& e : g_uiDesignRects) {
         if (!e.hwnd || e.parent != tab) continue;
         int x = MulDiv(e.x, fit, 1000);
@@ -1031,12 +1243,16 @@ static void StretchTabChildrenToWidth(HWND tab, int fit, int designTabW, int tab
         int w = max(1, MulDiv(e.w, fit, 1000));
         int h = max(1, MulDiv(e.h, fit, 1000));
         if (newInner != oldInner) {
-            if (x >= margin)
-                x = margin + MulDiv(x - margin, newInner, oldInner);
-            if (e.w >= designTabW * 50 / 100)
-                w = max(1, MulDiv(e.w, newInner, max(1, designTabW - 32)));
-            else if (e.x >= designTabW / 2)
-                x = margin + MulDiv(MulDiv(e.x, fit, 1000) - margin, newInner, oldInner);
+            auto mapX = [&](int v) { return v >= margin ? margin + MulDiv(v - margin, newInner, oldInner) : v; };
+            const SliderDef* def = FindSliderDef(GetDlgCtrlID(e.hwnd));
+            if (def && def->edit == GetDlgCtrlID(e.hwnd)) {
+                x = mapX(x + w) - w; // number boxes stay over the right end of their slider
+            }
+            else {
+                x = mapX(x);
+                if (e.w >= designTabW * 40 / 100)
+                    w = max(1, MulDiv(e.w, newInner, max(1, designTabW - 32)));
+            }
         }
         PlaceHwnd(e.hwnd, x, y, w, h);
     }
@@ -1156,17 +1372,30 @@ static void ApplyAdaptiveSettingsLayout(HWND dlg)
     }
 
     // Preview column
-    PlaceHwnd(hPrevTitle, prevX, hostY, prevInnerW, MulDiv(16, fit, 1000));
-    PlaceHwnd(hPreview, prevX, hostY + MulDiv(22, fit, 1000), prevSize, prevSize);
+    int prevTop = hostY + MulDiv(22, fit, 1000);
+    int bx = prevX + prevSize;
+    for (int id : { IDC_PREVIEW_BG, IDC_PREVIEW_FIT, IDC_PREVIEW_ACTUAL }) {
+        HWND b = GetDlgItem(dlg, id);
+        const UiDesignRect* dr = FindDesignRect(b);
+        if (!dr) continue;
+        const int bw = MulDiv(dr->w, fit, 1000), bh = MulDiv(dr->h, fit, 1000);
+        bx -= bw;
+        PlaceHwnd(b, bx, hostY, bw, bh);
+        bx -= MulDiv(6, fit, 1000);
+        prevTop = max(prevTop, hostY + bh + MulDiv(8, fit, 1000));
+    }
+    PlaceHwnd(hPrevTitle, prevX, hostY + MulDiv(6, fit, 1000), max(1, bx - prevX), MulDiv(16, fit, 1000));
+    PlaceHwnd(hPreview, prevX, prevTop, prevSize, prevSize);
 
     // Footer under content card
-    PlaceHwnd(hFooter, hostX + MulDiv(10, fit, 1000), ch - bot + MulDiv(8, fit, 1000),
+    PlaceHwnd(hFooter, hostX + MulDiv(10, fit, 1000), ch - bot + MulDiv(22, fit, 1000),
         max(1, hostW - MulDiv(20, fit, 1000)), MulDiv(16, fit, 1000));
 
     // Save / Cancel — bottom-right of the window
-    const int btnW = MulDiv(78, fit, 1000);
-    const int btnH = MulDiv(28, fit, 1000);
-    const int btnY = ch - bot + MulDiv(10, fit, 1000);
+    const UiDesignRect* okDr = FindDesignRect(hOk);
+    const int btnW = MulDiv(okDr ? okDr->w : 120, fit, 1000);
+    const int btnH = MulDiv(36, fit, 1000);
+    const int btnY = ch - bot + MulDiv(8, fit, 1000);
     PlaceHwnd(hCancel, cw - pad - btnW, btnY, btnW, btnH);
     PlaceHwnd(hOk, cw - pad - btnW * 2 - MulDiv(10, fit, 1000), btnY, btnW, btnH);
 
@@ -1446,6 +1675,18 @@ static void PaintCustomSlider(HWND hwnd, SliderState& st)
     if (tx < track.left) tx = track.left;
     if (tx > track.right) tx = track.right;
 
+    if (GetFocus() == hwnd) {
+        // Keyboard focus halo
+        const int r = thumbR + max(2, Ui(2));
+        HBRUSH hb = CreateSolidBrush(LerpColor(kColSurface, kColAccent, 0.4f));
+        HGDIOBJ ob = SelectObject(mem, hb);
+        HGDIOBJ op = SelectObject(mem, GetStockObject(NULL_PEN));
+        Ellipse(mem, tx - r, cy - r, tx + r + 1, cy + r + 1);
+        SelectObject(mem, ob);
+        SelectObject(mem, op);
+        DeleteObject(hb);
+    }
+
     // Pure GDI ellipse — no GDI+ alloc per paint (keeps drag snappy)
     HBRUSH thumbBr = CreateSolidBrush(kColThumb);
     HPEN ring = CreatePen(PS_SOLID, max(1, Ui(2)), kColAccent);
@@ -1545,6 +1786,37 @@ static LRESULT CALLBACK CustomSliderProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             InvalidateRect(hwnd, NULL, FALSE);
         }
         return 0;
+    case WM_KEYDOWN:
+    case WM_MOUSEWHEEL: {
+        const int step = max(1, (st.maxv - st.minv) / 200); // 1 for everything except the ms delay
+        int d = 0;
+        if (msg == WM_MOUSEWHEEL) {
+            // Precision touchpads send fractions of a notch
+            st.wheel += GET_WHEEL_DELTA_WPARAM(wParam);
+            d = st.wheel / WHEEL_DELTA * step;
+            st.wheel %= WHEEL_DELTA;
+            if (GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL) d *= 10;
+        }
+        else switch (wParam) {
+            case VK_RIGHT: case VK_UP: d = step; break;
+            case VK_LEFT: case VK_DOWN: d = -step; break;
+            case VK_PRIOR: d = step * 10; break;
+            case VK_NEXT: d = -step * 10; break;
+            case VK_HOME: d = st.minv - st.pos; break;
+            case VK_END: d = st.maxv - st.pos; break;
+            default: return CallWindowProcW(st.oldProc, hwnd, msg, wParam, lParam);
+        }
+        const int pos = max(st.minv, min(st.maxv, st.pos + d));
+        if (pos != st.pos && !st.dragging) {
+            st.pos = pos;
+            InvalidateRect(hwnd, NULL, FALSE);
+            SendMessageW(GetParent(hwnd), WM_HSCROLL, MAKEWPARAM(TB_THUMBTRACK, pos), (LPARAM)hwnd);
+        }
+        return 0;
+    }
+    case WM_SETFOCUS:
+        InvalidateRect(hwnd, NULL, FALSE);
+        break;
     case WM_CAPTURECHANGED:
         if (st.dragging) {
             st.dragging = false;
@@ -1563,8 +1835,8 @@ static LRESULT CALLBACK CustomSliderProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             st.dragging = false;
             if (GetCapture() == hwnd) ReleaseCapture();
             SendMessageW(GetParent(hwnd), WM_HSCROLL, MAKEWPARAM(TB_ENDTRACK, st.pos), (LPARAM)hwnd);
-            InvalidateRect(hwnd, NULL, FALSE);
         }
+        InvalidateRect(hwnd, NULL, FALSE);
         break;
     case WM_TIMER:
         KillTimer(hwnd, wParam);
@@ -1707,7 +1979,7 @@ static LRESULT CALLBACK OffsetEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         LRESULT lr = old ? CallWindowProcW(old, hwnd, msg, wParam, lParam) : DefWindowProcW(hwnd, msg, wParam, lParam);
         HDC hdc = GetDC(hwnd);
         RECT rc; GetClientRect(hwnd, &rc);
-        HPEN pen = CreatePen(PS_SOLID, 1, kColBorder);
+        HPEN pen = CreatePen(PS_SOLID, 1, kColAccent); // focused
         HGDIOBJ op = SelectObject(hdc, pen);
         HGDIOBJ ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
         Rectangle(hdc, rc.left, rc.top, rc.right, rc.bottom);
@@ -1716,6 +1988,23 @@ static LRESULT CALLBACK OffsetEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         DeleteObject(pen);
         ReleaseDC(hwnd, hdc);
         return lr;
+    }
+    case WM_KEYDOWN:
+    case WM_MOUSEWHEEL:
+    {
+        const int id = GetDlgCtrlID(hwnd);
+        if (id == IDC_COLOR_HEX) break;
+        if (msg == WM_KEYDOWN && wParam != VK_UP && wParam != VK_DOWN) break;
+        if (const SliderDef* def = FindSliderDef(id)) {
+            SendDlgItemMessageW(GetParent(hwnd), def->slider, msg, wParam, lParam);
+        }
+        else {
+            const bool up = msg == WM_KEYDOWN ? wParam == VK_UP : GET_WHEEL_DELTA_WPARAM(wParam) > 0;
+            const int v = (int)GetDlgItemInt(GetParent(hwnd), id, NULL, TRUE) + (up ? 1 : -1);
+            SetDlgItemInt(GetParent(hwnd), id, (UINT)v, TRUE);
+        }
+        SendMessageW(hwnd, EM_SETSEL, 0, -1);
+        return 0;
     }
     case WM_SETFOCUS:
     {
@@ -1772,6 +2061,11 @@ static void LayoutColorRail(HWND settings)
     const int gap = Ui(8);
     const bool shapeMode = (g_set.mode == Mode::SHAPE);
     const bool outlineOn = AnyOutline(g_set);
+
+    if (!shapeMode) {
+        g_colorRailCard = {}; // images keep their own colors: no card at all
+        return;
+    }
 
     const int cardL = pr.left;
     const int cardR = pr.right;
@@ -1840,7 +2134,7 @@ static void UpdateColorRailVisibility(HWND settings)
         HWND h = GetDlgItem(settings, id);
         if (h) ShowWindow(h, vis ? SW_SHOW : SW_HIDE);
     };
-    show(IDC_COLOR_TITLE, TRUE);
+    show(IDC_COLOR_TITLE, shapeMode);
     show(IDC_COLOR_BUTTON, shapeMode);
     for (int i = 0; i < 6; ++i)
         show(IDC_PRESET_COLOR0 + i, shapeMode);
@@ -1884,7 +2178,7 @@ static void LayoutOffsetEdits(HWND hDlg)
         RECT r; GetWindowRect(h, &r);
         MapWindowPoints(NULL, hDlg, (LPPOINT)&r, 2);
         int cy = (r.top + r.bottom) / 2;
-        int w = max(Ui(52), r.right - r.left);
+        int w = FindSliderDef(id) ? r.right - r.left : max(Ui(52), r.right - r.left);
         SetWindowPos(h, NULL, r.left, cy - hEdit / 2, w, hEdit,
             SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         SendMessageW(h, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(0, 0));
@@ -1898,6 +2192,7 @@ static void LayoutOffsetEdits(HWND hDlg)
     };
     fix(IDC_OFFSETX_EDIT);
     fix(IDC_OFFSETY_EDIT);
+    for (const auto& d : kSliders) fix(d.edit);
 }
 
 static void StyleSectionLabels(HWND hDlg)
@@ -1913,7 +2208,7 @@ static void StyleSectionLabels(HWND hDlg)
     const int secs[] = {
         IDC_SEC_SHAPE, IDC_SEC_DIMS, IDC_SEC_POS, IDC_SEC_OUTLINE,
         IDC_SEC_THEME, IDC_SEC_OPTS, IDC_SEC_PROFILE, IDC_SEC_HOTKEY1, IDC_SEC_HOTKEY2,
-        IDC_SEC_DOT, IDC_SEC_CIRCLE, IDC_SEC_HOTKEY3, IDC_SEC_SHARE
+        IDC_SEC_DOT, IDC_SEC_CIRCLE, IDC_SEC_HOTKEY3, IDC_SEC_SHARE, IDC_SEC_LANG
     };
     for (int id : secs) {
         HWND h = GetDlgItem(hDlg, id);
@@ -1954,6 +2249,12 @@ static void PaintTabDecor(HWND hDlg, HDC hdc)
     auto hair = [&](int yU) {
         RECT u = { 16, yU, 364, yU + 1 };
         MapDlgU(hDlg, &u);
+        if (HWND full = GetDlgItem(hDlg, IDC_PAGE_SUBTITLE)) {
+            RECT r; GetWindowRect(full, &r); // a full-width row: follows the stretched layout
+            MapWindowPoints(NULL, hDlg, (LPPOINT)&r, 2);
+            u.left = r.left;
+            u.right = r.right;
+        }
         HPEN pen = CreatePen(PS_SOLID, 1, kColBorder);
         HGDIOBJ op = SelectObject(hdc, pen);
         MoveToEx(hdc, u.left, u.top, NULL);
@@ -2095,7 +2396,10 @@ static void DrawOwnerButton(DRAWITEMSTRUCT* dis)
     const bool themeDarkBtn = (id == IDC_THEME_DARK);
     const bool themeLightBtn = (id == IDC_THEME_LIGHT);
     const bool themeSelected =
-        (themeDarkBtn && g_uiThemeDark) || (themeLightBtn && !g_uiThemeDark);
+        (themeDarkBtn && g_uiThemeDark) || (themeLightBtn && !g_uiThemeDark) ||
+        (id == IDC_LANG_EN && !g_langRu) || (id == IDC_LANG_RU && g_langRu) ||
+        (id == IDC_PREVIEW_ACTUAL && !g_previewFit) || (id == IDC_PREVIEW_FIT && g_previewFit) ||
+        (id == IDC_PREVIEW_BG && g_previewLight);
     const bool primary = (id == IDOK) || themeSelected;
     const bool pressed = (dis->itemState & ODS_SELECTED) != 0;
     const bool danger = (id == IDC_RESET_DEFAULTS || id == IDC_PROFILE_DELETE ||
@@ -2310,6 +2614,7 @@ static void RestoreSettingsDialogSnapshot()
     g_profile_mod = g_snapProfileMod;
     g_profile_vk = g_snapProfileVk;
     g_activeProfile = g_snapActiveProfile;
+    g_langRu = g_snapLangRu;
     if (g_uiThemeDark != g_snapThemeDark) {
         ApplyUiTheme(g_snapThemeDark);
         RefreshOpenUiChrome();
@@ -2356,9 +2661,18 @@ static void RequestLiveVisuals(HWND hTabDlg, bool force)
 static void UpdateAppearanceControlEnable(HWND hDlg)
 {
     if (!hDlg) return;
-    BOOL shapeMode = (g_set.mode == Mode::SHAPE) ? TRUE : FALSE;
-    EnableWindow(GetDlgItem(hDlg, IDC_THICK_SLIDER), shapeMode);
-    EnableWindow(GetDlgItem(hDlg, IDC_GAP_SLIDER), shapeMode);
+    // Only show what actually affects the current crosshair
+    const bool shapeMode = (g_set.mode == Mode::SHAPE);
+    const bool thick = shapeMode && ShapeUsesThickness(g_set.shape);
+    const bool gap = shapeMode && ShapeUsesGap(g_set.shape);
+    auto show = [&](std::initializer_list<int> ids, bool on) {
+        for (int id : ids)
+            if (HWND h = GetDlgItem(hDlg, id)) ShowWindow(h, on ? SW_SHOW : SW_HIDE);
+    };
+    show({ IDC_THICK_TEXT, IDC_THICK_LABEL, IDC_THICK_SLIDER }, thick);
+    show({ IDC_GAP_TEXT, IDC_GAP_LABEL, IDC_GAP_SLIDER }, gap);
+    show({ IDC_SEC_OUTLINE, IDC_OUTLINE_CHECK, IDC_OUTLINE_ON_TEXT, IDC_OUTLINE_W_TEXT,
+           IDC_OUTLINE_LABEL, IDC_OUTLINE_SLIDER }, shapeMode);
     HWND shell = GetParent(hDlg);
     if (shell) UpdateColorRailVisibility(shell);
     else if (g_hSettingsDlg) UpdateColorRailVisibility(g_hSettingsDlg);
@@ -2383,6 +2697,35 @@ static std::wstring ConfigPath()
 static std::wstring ProfilesPath()
 {
     return ExeDir() + L"\\profiles.ini";
+}
+
+// ---------- Start with Windows ----------
+static const wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+static const wchar_t kRunValue[] = L"CrosshairARTJ";
+
+static std::wstring AutostartCommand()
+{
+    wchar_t buf[MAX_PATH * 4] = {};
+    GetModuleFileNameW(NULL, buf, _countof(buf));
+    return L"\"" + std::wstring(buf) + L"\"";
+}
+
+// On only if the entry starts this very exe (the folder may have been moved or copied)
+static bool IsAutostartOn()
+{
+    wchar_t buf[MAX_PATH * 4 + 2] = {};
+    DWORD cb = sizeof(buf);
+    return RegGetValueW(HKEY_CURRENT_USER, kRunKey, kRunValue, RRF_RT_REG_SZ, NULL, buf, &cb) == ERROR_SUCCESS &&
+        _wcsicmp(buf, AutostartCommand().c_str()) == 0;
+}
+
+static bool SetAutostart(bool on)
+{
+    if (on == IsAutostartOn()) return true;
+    if (!on) return RegDeleteKeyValueW(HKEY_CURRENT_USER, kRunKey, kRunValue) == ERROR_SUCCESS;
+    const std::wstring cmd = AutostartCommand();
+    return RegSetKeyValueW(HKEY_CURRENT_USER, kRunKey, kRunValue, REG_SZ, cmd.c_str(),
+        (DWORD)((cmd.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
 }
 
 // ---------- User images ----------
@@ -2413,7 +2756,7 @@ static int ImageChoiceCount() { return (int)(g_imageNames.size() + g_customImage
 static std::wstring ImageChoiceName(int i)
 {
     const int nb = (int)g_imageNames.size();
-    return i < nb ? g_imageNames[i] : g_customImages[i - nb];
+    return i < nb ? std::wstring(Tr(g_imageNames[i].c_str())) : g_customImages[i - nb];
 }
 
 static int CurrentImageChoice(const Settings& s)
@@ -2475,17 +2818,17 @@ static bool ImportCustomImage(HWND owner)
     ofn.lpstrFilter = L"PNG images (*.png)\0*.png\0";
     ofn.lpstrFile = path;
     ofn.nMaxFile = _countof(path);
-    ofn.lpstrTitle = L"Choose a crosshair image";
+    ofn.lpstrTitle = Tr(L"Choose a crosshair image");
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
     if (!GetOpenFileNameW(&ofn)) return false;
 
     auto fail = [&](const wchar_t* m) {
-        MessageBoxW(owner, m, L"Load image", MB_OK | MB_ICONWARNING);
+        MessageBoxW(owner, m, Tr(L"Load image"), MB_OK | MB_ICONWARNING);
         return false;
     };
     Bitmap* probe = LoadBitmapFromFile(path);
     if (!probe)
-        return fail(L"This file can't be used. Choose a PNG no larger than 4096 x 4096 pixels and 16 MB.");
+        return fail(Tr(L"This file can't be used. Choose a PNG no larger than 4096 x 4096 pixels and 16 MB."));
     const int longest = (int)max(probe->GetWidth(), probe->GetHeight());
     delete probe;
 
@@ -2495,14 +2838,14 @@ static bool ImportCustomImage(HWND owner)
     if (_wcsicmp((dir + L"\\" + name).c_str(), path) != 0) {
         RefreshCustomImages();
         if ((int)g_customImages.size() >= kMaxCustomImages)
-            return fail(L"The images folder is full. Delete some files from it first.");
+            return fail(Tr(L"The images folder is full. Delete some files from it first."));
         std::wstring stem = name.substr(0, name.size() - wcslen(PathFindExtensionW(name.c_str())));
         if (stem.size() > 100) stem.resize(100);
         name = stem + L".png";
         for (int n = 2; GetFileAttributesW((dir + L"\\" + name).c_str()) != INVALID_FILE_ATTRIBUTES; ++n)
             name = stem + L" (" + std::to_wstring(n) + L").png";
         if (!CopyFileW(path, (dir + L"\\" + name).c_str(), TRUE))
-            return fail(L"Couldn't copy the image into the app's \"images\" folder. Is the folder read-only?");
+            return fail(Tr(L"Couldn't copy the image into the app's \"images\" folder. Is the folder read-only?"));
     }
     g_set.mode = Mode::PNG;
     g_set.customPng = name;
@@ -2634,7 +2977,7 @@ static void ApplySettingsWindowChrome(HWND hwnd, bool useDark)
 
 static std::wstring FormatHotkeyString(UINT mod, UINT vk)
 {
-    if (vk == 0) return L"(not set)";
+    if (vk == 0) return Tr(L"(not set)");
     std::wstring s;
     if (mod & MOD_CONTROL) s += L"Ctrl+";
     if (mod & MOD_ALT) s += L"Alt+";
@@ -2642,8 +2985,14 @@ static std::wstring FormatHotkeyString(UINT mod, UINT vk)
     if (mod & MOD_WIN) s += L"Win+";
     UINT sc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
     LONG lp = (LONG)(sc << 16);
+    // Without the "extended" bit Insert, Home etc. are reported as numpad keys
+    if (vk == VK_INSERT || vk == VK_DELETE || vk == VK_HOME || vk == VK_END || vk == VK_PRIOR ||
+        vk == VK_NEXT || (vk >= VK_LEFT && vk <= VK_DOWN) || vk == VK_DIVIDE)
+        lp |= 1 << 24;
     wchar_t name[64] = {};
-    if (GetKeyNameTextW(lp, name, 64) > 0)
+    if (vk == VK_PAUSE)
+        s += L"Pause";
+    else if (GetKeyNameTextW(lp, name, 64) > 0)
         s += name;
     else
         s += L"?";
@@ -2655,10 +3004,10 @@ static void UpdateHotkeyLabels(HWND hProfilesDlg)
     if (!hProfilesDlg) return;
     std::wstring t = FormatHotkeyString(g_toggle_mod, g_toggle_vk);
     std::wstring c = FormatHotkeyString(g_cycle_mod, g_cycle_vk);
-    if (g_toggle_vk && !g_toggleRegOk) t += L"  (in use)";
-    if (g_cycle_vk && !g_cycleRegOk) c += L"  (in use)";
+    if (g_toggle_vk && !g_toggleRegOk) t += Tr(L"  (in use)");
+    if (g_cycle_vk && !g_cycleRegOk) c += Tr(L"  (in use)");
     std::wstring p = FormatHotkeyString(g_profile_mod, g_profile_vk);
-    if (g_profile_vk && !g_profileRegOk) p += L"  (in use)";
+    if (g_profile_vk && !g_profileRegOk) p += Tr(L"  (in use)");
     SetDlgItemTextW(hProfilesDlg, IDC_HOTKEY_PROFILE_DISP, p.c_str());
     SetDlgItemTextW(hProfilesDlg, IDC_HOTKEY_TOGGLE_DISP, t.c_str());
     SetDlgItemTextW(hProfilesDlg, IDC_HOTKEY_CYCLE_DISP, c.c_str());
@@ -2773,9 +3122,19 @@ static void CycleCrosshairStyle()
     RefreshOpenSettingsTab();
 }
 
+// Keys that make sense as a global shortcut without Ctrl/Alt/Shift/Win.
+// Everything else would stop working for typing in every other app.
+static bool IsStandaloneHotkey(UINT vk)
+{
+    return (vk >= VK_F1 && vk <= VK_F24) || (vk >= VK_NUMPAD0 && vk <= VK_DIVIDE) ||
+        vk == VK_INSERT || vk == VK_HOME || vk == VK_END || vk == VK_PRIOR || vk == VK_NEXT ||
+        vk == VK_PAUSE || vk == VK_SCROLL;
+}
+
 static LRESULT CALLBACK HotkeyCapKbProc(int nCode, WPARAM wParam, LPARAM lParam)
 {
     if (nCode == HC_ACTION && g_hotkeyCapDlg &&
+        IsWindowEnabled(g_hotkeyCapDlg) && // let the keyboard dismiss our own message box
         (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN))
     {
         const KBDLLHOOKSTRUCT* ks = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
@@ -2796,7 +3155,7 @@ static LRESULT CALLBACK HotkeyCapKbProc(int nCode, WPARAM wParam, LPARAM lParam)
         if (GetAsyncKeyState(VK_SHIFT) & 0x8000) mod |= MOD_SHIFT;
         if (GetAsyncKeyState(VK_MENU) & 0x8000) mod |= MOD_ALT;
         if ((GetAsyncKeyState(VK_LWIN) & 0x8000) || (GetAsyncKeyState(VK_RWIN) & 0x8000)) mod |= MOD_WIN;
-        if (mod == 0) {
+        if (mod == 0 && !IsStandaloneHotkey(vk)) {
             PostMessageW(g_hotkeyCapDlg, WM_USER + 50, 0, 0);
             return 1;
         }
@@ -2822,6 +3181,7 @@ static INT_PTR CALLBACK HotkeyCapDlgProc(HWND dlg, UINT msg, WPARAM wParam, LPAR
     (void)lParam;
     switch (msg) {
     case WM_INITDIALOG:
+        TranslateTree(dlg);
         ScaleDialogToCurrentUiFit(dlg);
         TryEnableWin11Styling(dlg, g_uiThemeDark);
         ApplySettingsWindowChrome(dlg, g_uiThemeDark);
@@ -2832,7 +3192,7 @@ static INT_PTR CALLBACK HotkeyCapDlgProc(HWND dlg, UINT msg, WPARAM wParam, LPAR
         g_hotkeyCapDlg = dlg;
         g_hotkeyCapHook = SetWindowsHookExW(WH_KEYBOARD_LL, HotkeyCapKbProc, GetModuleHandleW(NULL), 0);
         if (!g_hotkeyCapHook) {
-            MessageBoxW(dlg, L"Could not start hotkey capture.", L"Hotkey", MB_OK | MB_ICONERROR);
+            MessageBoxW(dlg, Tr(L"Could not start hotkey capture."), Tr(L"Hotkey"), MB_OK | MB_ICONERROR);
             EndDialog(dlg, IDCANCEL);
             return TRUE;
         }
@@ -2864,8 +3224,8 @@ static INT_PTR CALLBACK HotkeyCapDlgProc(HWND dlg, UINT msg, WPARAM wParam, LPAR
         break;
     case WM_USER + 50:
         MessageBoxW(dlg,
-            L"Use at least one modifier (Ctrl, Alt, Shift, or Win).",
-            L"Hotkey", MB_OK | MB_ICONINFORMATION);
+            Tr(L"This key needs Ctrl, Alt, Shift or Win. F1-F12, Insert, Home, End, Page Up, Page Down, Pause and the numpad also work on their own."),
+            Tr(L"Hotkey"), MB_OK | MB_ICONINFORMATION);
         return TRUE;
     case WM_CLOSE:
         UninstallHotkeyCapHook();
@@ -3022,6 +3382,7 @@ static void SaveSettingsToConfig()
         std::to_wstring(((unsigned)g_profile_mod << 16) | (g_profile_vk & 0xFFFFu)));
 
     WriteStringToIni(L"UI", L"darkTheme", g_uiThemeDark ? L"1" : L"0");
+    WriteStringToIni(L"UI", L"language", g_langRu ? L"ru" : L"en");
 
 }
 
@@ -3080,6 +3441,11 @@ static void LoadSettingsFromConfig()
     }
 
     g_uiThemeDark = ReadIntFromIni(L"UI", L"darkTheme", 1) != 0;
+    g_previewFit = ReadIntFromIni(L"UI", L"previewFit", 0) != 0;
+    g_previewLight = ReadIntFromIni(L"UI", L"previewLight", 0) != 0;
+    // First run: follow the Windows display language
+    const std::wstring lang = ReadStringFromIni(L"UI", L"language", L"");
+    g_langRu = lang.empty() ? PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_RUSSIAN : lang == L"ru";
     ApplyUiTheme(g_uiThemeDark);
 }
 
@@ -3620,6 +3986,29 @@ static void DrawCrosshairOpaque(Graphics& g, int cx, int cy, const Settings& s)
     }
 }
 
+// Distance from the center to the farthest drawn pixel (for the "Fit" preview)
+static int CrosshairHalfExtent(const Settings& s)
+{
+    if (s.mode == Mode::PNG) return s.size / 2 + 1;
+    const int o = s.outlineEnabled ? s.outlineThickness : 0;
+    const int t = s.thickness;
+    int r = 0;
+    switch (s.shape) {
+    case ShapeType::DOT: r = s.size; break;
+    case ShapeType::CIRCLE:
+    case ShapeType::RING: r = s.size + t / 2 + 1; break;
+    case ShapeType::TSHAPE: r = s.size / 2 + t; break;
+    case ShapeType::SMALL_CROSS: r = max(s.size / 4, s.gap / 2 + 1) + 1; break;
+    default: r = max(s.size / 2, s.gap / 2 + 1) + 1; break;
+    }
+    r = max(r, t) + o;
+    if (s.circleEnabled)
+        r = max(r, s.circleRadius + s.circleThickness / 2 + 1 + (s.circleOutline ? s.outlineThickness : 0));
+    if (s.dotEnabled)
+        r = max(r, s.dotSize / 2 + 1 + (s.dotOutline ? s.outlineThickness : 0));
+    return r + 1;
+}
+
 // ---------- Render overlay ----------
 // The DIB is reused between renders; it's only reallocated when the overlay size changes.
 static HDC g_ovMemDC = NULL;
@@ -3989,6 +4378,7 @@ static INT_PTR CALLBACK ColorPickerDlgProc(HWND dlg, UINT msg, WPARAM wParam, LP
     switch (msg) {
     case WM_INITDIALOG: {
         g_cp.dlg = dlg;
+        TranslateTree(dlg);
         ScaleDialogToCurrentUiFit(dlg);
         TryEnableWin11Styling(dlg, g_uiThemeDark);
         ApplySettingsWindowChrome(dlg, g_uiThemeDark);
@@ -4136,6 +4526,14 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
         }
 
         int dlgId = (int)lParam;
+        TranslateTree(hDlg);
+        for (const auto& d : kSliders) {
+            if (!GetDlgItem(hDlg, d.slider)) continue;
+            SendDlgItemMessageW(hDlg, d.slider, TBM_SETRANGE, TRUE, MAKELPARAM(d.lo, d.hi));
+            SendDlgItemMessageW(hDlg, d.slider, TBM_SETPOS, TRUE, d.get(g_set));
+            SendDlgItemMessageW(hDlg, d.edit, EM_SETLIMITTEXT, 4, 0);
+            SetDlgItemInt(hDlg, d.edit, d.get(g_set), FALSE);
+        }
 
         if (dlgId == IDD_TAB_APPEARANCE)
         {
@@ -4143,8 +4541,8 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
             SendMessageW(hMode, CB_SETITEMHEIGHT, (WPARAM)-1, 28);
             SendMessageW(hMode, CB_SETITEMHEIGHT, 0, 28);
             SendMessageW(hMode, CB_RESETCONTENT, 0, 0);
-            SendMessageW(hMode, CB_ADDSTRING, 0, (LPARAM)L"PNG Image");
-            SendMessageW(hMode, CB_ADDSTRING, 0, (LPARAM)L"Programmatic Shape");
+            SendMessageW(hMode, CB_ADDSTRING, 0, (LPARAM)Tr(L"PNG Image"));
+            SendMessageW(hMode, CB_ADDSTRING, 0, (LPARAM)Tr(L"Programmatic Shape"));
             SendMessageW(hMode, CB_SETCURSEL, (g_set.mode == Mode::PNG) ? 0 : 1, 0);
 
             HWND hCross = GetDlgItem(hDlg, IDC_CROSS_COMBO);
@@ -4156,32 +4554,11 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
             }
             else {
                 for (auto& name : g_shapeNames)
-                    SendMessageW(hCross, CB_ADDSTRING, 0, (LPARAM)name.c_str());
+                    SendMessageW(hCross, CB_ADDSTRING, 0, (LPARAM)Tr(name.c_str()));
                 SendMessageW(hCross, CB_SETCURSEL, (int)g_set.shape, 0);
             }
 
             SetOwnCheck(GetDlgItem(hDlg, IDC_OUTLINE_CHECK), g_set.outlineEnabled);
-
-            SendMessageW(GetDlgItem(hDlg, IDC_OUTLINE_SLIDER), TBM_SETRANGE, TRUE, MAKELPARAM(1, 20));
-            SendMessageW(GetDlgItem(hDlg, IDC_OUTLINE_SLIDER), TBM_SETPOS, TRUE, g_set.outlineThickness);
-            SetDlgItemInt(hDlg, IDC_OUTLINE_LABEL, g_set.outlineThickness, FALSE);
-
-
-            SendMessageW(GetDlgItem(hDlg, IDC_SIZE_SLIDER), TBM_SETRANGE, TRUE, MAKELPARAM(1, 256));
-            SendMessageW(GetDlgItem(hDlg, IDC_SIZE_SLIDER), TBM_SETPOS, TRUE, g_set.size);
-            SetDlgItemInt(hDlg, IDC_SIZE_LABEL, g_set.size, FALSE);
-
-            SendMessageW(GetDlgItem(hDlg, IDC_THICK_SLIDER), TBM_SETRANGE, TRUE, MAKELPARAM(1, 20));
-            SendMessageW(GetDlgItem(hDlg, IDC_THICK_SLIDER), TBM_SETPOS, TRUE, g_set.thickness);
-            SetDlgItemInt(hDlg, IDC_THICK_LABEL, g_set.thickness, FALSE);
-
-            SendMessageW(GetDlgItem(hDlg, IDC_GAP_SLIDER), TBM_SETRANGE, TRUE, MAKELPARAM(0, 50));
-            SendMessageW(GetDlgItem(hDlg, IDC_GAP_SLIDER), TBM_SETPOS, TRUE, g_set.gap);
-            SetDlgItemInt(hDlg, IDC_GAP_LABEL, g_set.gap, FALSE);
-
-            SendMessageW(GetDlgItem(hDlg, IDC_OPACITY_SLIDER), TBM_SETRANGE, TRUE, MAKELPARAM(0, 255));
-            SendMessageW(GetDlgItem(hDlg, IDC_OPACITY_SLIDER), TBM_SETPOS, TRUE, g_set.opacity);
-            SetDlgItemInt(hDlg, IDC_OPACITY_LABEL, g_set.opacity, FALSE);
 
             SetDlgItemInt(hDlg, IDC_OFFSETX_EDIT, g_set.offsetX, TRUE);
             SetDlgItemInt(hDlg, IDC_OFFSETY_EDIT, g_set.offsetY, TRUE);
@@ -4189,14 +4566,11 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
         }
         else if (dlgId == IDD_TAB_BEHAVIOR)
         {
+            SetOwnCheck(GetDlgItem(hDlg, IDC_AUTOSTART), g_autostart);
             SetOwnCheck(GetDlgItem(hDlg, IDC_SHOWONSTART), g_set.showOnStart);
             SetOwnCheck(GetDlgItem(hDlg, IDC_FOLLOW), g_set.followMonitor);
             SetOwnCheck(GetDlgItem(hDlg, IDC_EDITMODE), g_set.editMode);
             SetOwnCheck(GetDlgItem(hDlg, IDC_RIGHTHIDE), g_set.rightHide);
-            SendMessageW(GetDlgItem(hDlg, IDC_RMB_DELAY_SLIDER), TBM_SETRANGE, TRUE, MAKELPARAM(0, 2000));
-            SendMessageW(GetDlgItem(hDlg, IDC_RMB_DELAY_SLIDER), TBM_SETPOS, TRUE, g_set.rmbHideDelay);
-            SetDlgItemInt(hDlg, IDC_RMB_DELAY_LABEL, g_set.rmbHideDelay, FALSE);
-
             DestroyBehaviorTooltip();
             g_hBehaviorTooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, NULL,
                 WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
@@ -4214,11 +4588,12 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
                     ti.lpszText = (LPWSTR)t;
                     SendMessageW(g_hBehaviorTooltip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
                 };
-                addTip(IDC_SHOWONSTART, L"Show the crosshair when the app starts.");
-                addTip(IDC_FOLLOW, L"Move the overlay to the monitor that contains the active window.");
-                addTip(IDC_EDITMODE, L"Turn off click-through so you can drag the overlay.");
-                addTip(IDC_RIGHTHIDE, L"Hide the crosshair while the right mouse button is held.");
-                addTip(IDC_RMB_DELAY_SLIDER, L"Delay in milliseconds before hiding after RMB press.");
+                addTip(IDC_AUTOSTART, Tr(L"Launch the app when you sign in. Applied when you press Save."));
+                addTip(IDC_SHOWONSTART, Tr(L"Show the crosshair when the app starts."));
+                addTip(IDC_FOLLOW, Tr(L"Move the overlay to the monitor that contains the active window."));
+                addTip(IDC_EDITMODE, Tr(L"Turn off click-through so you can drag the overlay."));
+                addTip(IDC_RIGHTHIDE, Tr(L"Hide the crosshair while the right mouse button is held."));
+                addTip(IDC_RMB_DELAY_SLIDER, Tr(L"Delay in milliseconds before hiding after RMB press."));
             }
             StyleSectionLabels(hDlg);
         }
@@ -4228,17 +4603,9 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
             SetOwnCheck(GetDlgItem(hDlg, IDC_DOT_OUTLINE), g_set.dotOutline);
             SetOwnCheck(GetDlgItem(hDlg, IDC_CIRCLE_CHECK), g_set.circleEnabled);
             SetOwnCheck(GetDlgItem(hDlg, IDC_CIRCLE_OUTLINE), g_set.circleOutline);
-            auto slider = [&](int id, int label, int hi, int pos) {
-                SendDlgItemMessageW(hDlg, id, TBM_SETRANGE, TRUE, MAKELPARAM(1, hi));
-                SendDlgItemMessageW(hDlg, id, TBM_SETPOS, TRUE, pos);
-                SetDlgItemInt(hDlg, label, pos, FALSE);
-            };
-            slider(IDC_DOT_SIZE_SLIDER, IDC_DOT_SIZE_LABEL, 64, g_set.dotSize);
-            slider(IDC_CIRCLE_RADIUS_SLIDER, IDC_CIRCLE_RADIUS_LABEL, 128, g_set.circleRadius);
-            slider(IDC_CIRCLE_THICK_SLIDER, IDC_CIRCLE_THICK_LABEL, 20, g_set.circleThickness);
             if (g_set.mode == Mode::PNG)
                 SetDlgItemTextW(hDlg, IDC_LAYERS_NOTE,
-                    L"Layers are drawn with shapes only. To see them, set Mode to Programmatic Shape on the Appearance page.");
+                    Tr(L"Layers are drawn with shapes only. To see them, set Mode to Programmatic Shape on the Appearance page."));
             StyleSectionLabels(hDlg);
         }
         else if (dlgId == IDD_TAB_PROFILES)
@@ -4248,7 +4615,7 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
             SendMessageW(hCombo, CB_SETITEMHEIGHT, 0, 28);
             LoadProfileList(hCombo);
             SendDlgItemMessageW(hDlg, IDC_PROFILE_NAME, EM_SETLIMITTEXT, 60, 0);
-            SendDlgItemMessageW(hDlg, IDC_PROFILE_NAME, EM_SETCUEBANNER, TRUE, (LPARAM)L"New profile name");
+            SendDlgItemMessageW(hDlg, IDC_PROFILE_NAME, EM_SETCUEBANNER, TRUE, (LPARAM)Tr(L"New profile name"));
             UpdateHotkeyLabels(hDlg);
             StyleSectionLabels(hDlg);
         }
@@ -4325,6 +4692,24 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
         return TRUE;
     }
     case WM_COMMAND:
+        if (const SliderDef* def = FindSliderDef(LOWORD(wParam))) {
+            // Typed value. Out-of-range numbers are pulled in when the box loses focus.
+            HWND edit = GetDlgItem(hDlg, def->edit);
+            const bool leaving = HIWORD(wParam) == EN_KILLFOCUS;
+            if (!leaving && (HIWORD(wParam) != EN_CHANGE || GetFocus() != edit)) break;
+            BOOL ok = FALSE;
+            int v = (int)GetDlgItemInt(hDlg, def->edit, &ok, FALSE);
+            const bool inRange = ok && v >= def->lo && v <= def->hi;
+            if (leaving && ok && !inRange) v = v < def->lo ? def->lo : def->hi;
+            const bool apply = leaving ? (ok && !inRange) : inRange;
+            if (apply && def->get(g_set) != v) {
+                def->set(g_set, v);
+                SendDlgItemMessageW(hDlg, def->slider, TBM_SETPOS, TRUE, v);
+                RequestLiveVisuals(hDlg, false);
+            }
+            if (leaving) SetDlgItemInt(hDlg, def->edit, def->get(g_set), FALSE);
+            break;
+        }
         switch (LOWORD(wParam))
         {
         case IDC_MODE_COMBO:
@@ -4343,7 +4728,7 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
                 }
                 else {
                     for (auto& name : g_shapeNames)
-                        SendMessageW(hCross, CB_ADDSTRING, 0, (LPARAM)name.c_str());
+                        SendMessageW(hCross, CB_ADDSTRING, 0, (LPARAM)Tr(name.c_str()));
                     SendMessageW(hCross, CB_SETCURSEL, (int)g_set.shape, 0);
                 }
                 UpdateAppearanceControlEnable(hDlg);
@@ -4363,6 +4748,7 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
                 if (idx < 0) break;
                 if (g_set.mode == Mode::PNG) SelectImageChoice(g_set, idx);
                 else g_set.shape = (ShapeType)idx;
+                UpdateAppearanceControlEnable(hDlg);
                 RefreshSettingsPreview(hDlg);
                 RenderOverlay();
             }
@@ -4435,6 +4821,18 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
                 RefreshOpenUiChrome();
             }
             return TRUE;
+        case IDC_LANG_EN:
+        case IDC_LANG_RU:
+            g_langRu = (LOWORD(wParam) == IDC_LANG_RU);
+            if (g_hSettingsDlg) {
+                TranslateTree(g_hSettingsDlg);
+                RefreshOpenSettingsTab();
+            }
+            return TRUE;
+        case IDC_AUTOSTART:
+            g_autostart = !GetOwnCheck(GetDlgItem(hDlg, IDC_AUTOSTART));
+            SetOwnCheck(GetDlgItem(hDlg, IDC_AUTOSTART), g_autostart);
+            break;
         case IDC_SHOWONSTART:
         case IDC_FOLLOW:
         case IDC_EDITMODE:
@@ -4499,8 +4897,8 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
             GetProfileNameFromCombo(hDlg, name, 128);
             if (!name[0]) {
                 MessageBoxW(GetAncestor(hDlg, GA_ROOT),
-                    L"Choose a profile to overwrite, or type a name below and press \"Save as new\".",
-                    L"Save profile", MB_OK | MB_ICONINFORMATION);
+                    Tr(L"Choose a profile to overwrite, or type a name below and press \"Save as new\"."),
+                    Tr(L"Save profile"), MB_OK | MB_ICONINFORMATION);
                 break;
             }
             SaveProfile(name, g_set);
@@ -4518,15 +4916,15 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
             const size_t last = name.find_last_not_of(L" \t");
             name = (first == std::wstring::npos) ? L"" : name.substr(first, last - first + 1);
             if (name.empty() || name.find_first_of(L"[]") != std::wstring::npos) {
-                MessageBoxW(root, name.empty() ? L"Type a name for the new profile first."
-                        : L"Profile names can't contain [ or ].",
-                    L"Save profile", MB_OK | MB_ICONINFORMATION);
+                MessageBoxW(root, name.empty() ? Tr(L"Type a name for the new profile first.")
+                        : Tr(L"Profile names can't contain [ or ]."),
+                    Tr(L"Save profile"), MB_OK | MB_ICONINFORMATION);
                 SetFocus(GetDlgItem(hDlg, IDC_PROFILE_NAME));
                 break;
             }
             if (FindProfile(ListProfiles(), name) >= 0) {
-                const std::wstring q = L"Profile \"" + name + L"\" already exists. Overwrite it?";
-                if (MessageBoxW(root, q.c_str(), L"Save profile",
+                const std::wstring q = Tr(L"Profile \"") + name + Tr(L"\" already exists. Overwrite it?");
+                if (MessageBoxW(root, q.c_str(), Tr(L"Save profile"),
                         MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) != IDOK)
                     break;
             }
@@ -4542,8 +4940,8 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
             wchar_t name[128];
             GetProfileNameFromCombo(hDlg, name, 128);
             if (wcslen(name) > 0) {
-                std::wstring q = L"Delete profile \"" + std::wstring(name) + L"\"?\n\nThis can't be undone.";
-                if (MessageBoxW(GetAncestor(hDlg, GA_ROOT), q.c_str(), L"Delete profile",
+                std::wstring q = Tr(L"Delete profile \"") + std::wstring(name) + Tr(L"\"?\n\nThis can't be undone.");
+                if (MessageBoxW(GetAncestor(hDlg, GA_ROOT), q.c_str(), Tr(L"Delete profile"),
                         MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK)
                     break;
                 std::wstring section = L"profile_" + std::wstring(name);
@@ -4573,12 +4971,12 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
 
         case IDC_SHARE_COPY:
             if (g_set.mode != Mode::SHAPE) {
-                SetDlgItemTextW(hDlg, IDC_SHARE_STATUS, L"PNG crosshairs can't be shared as a code.");
+                SetDlgItemTextW(hDlg, IDC_SHARE_STATUS, Tr(L"PNG crosshairs can't be shared as a code."));
             }
             else {
                 const std::wstring code = EncodeShareCode(g_set);
                 SetDlgItemTextW(hDlg, IDC_SHARE_STATUS, SetClipboardText(hDlg, code)
-                    ? (L"Copied: " + code).c_str() : L"Couldn't access the clipboard. Try again.");
+                    ? (Tr(L"Copied: ") + code).c_str() : Tr(L"Couldn't access the clipboard. Try again."));
             }
             break;
         case IDC_SHARE_PASTE:
@@ -4586,13 +4984,13 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
                 g_activeProfile.clear();
                 SendDlgItemMessageW(hDlg, IDC_PROFILE_COMBO, CB_SETCURSEL, (WPARAM)-1, 0);
                 InvalidateRect(GetDlgItem(hDlg, IDC_PROFILE_COMBO), NULL, FALSE);
-                SetDlgItemTextW(hDlg, IDC_SHARE_STATUS, L"Crosshair applied. Press Save to keep it.");
+                SetDlgItemTextW(hDlg, IDC_SHARE_STATUS, Tr(L"Crosshair applied. Press Save to keep it."));
                 if (g_hSettingsDlg) UpdateColorRailVisibility(g_hSettingsDlg);
                 RefreshSettingsPreview(hDlg);
                 RenderOverlay();
             }
             else {
-                SetDlgItemTextW(hDlg, IDC_SHARE_STATUS, L"No valid crosshair code in the clipboard.");
+                SetDlgItemTextW(hDlg, IDC_SHARE_STATUS, Tr(L"No valid crosshair code in the clipboard."));
             }
             break;
 
@@ -4601,15 +4999,15 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
         case IDC_HOTKEY_PROFILE_SET:
             if (DialogBoxParamW(g_hInst, MAKEINTRESOURCEW(IDD_HOTKEY_CAPTURE), hDlg, HotkeyCapDlgProc, 0) == IDOK) {
                 struct { int setId; UINT* mod; UINT* vk; const bool* regOk; const wchar_t* name; } keys[] = {
-                    { IDC_HOTKEY_TOGGLE_SET, &g_toggle_mod, &g_toggle_vk, &g_toggleRegOk, L"Toggle visibility" },
-                    { IDC_HOTKEY_CYCLE_SET, &g_cycle_mod, &g_cycle_vk, &g_cycleRegOk, L"Cycle style" },
-                    { IDC_HOTKEY_PROFILE_SET, &g_profile_mod, &g_profile_vk, &g_profileRegOk, L"Next profile" },
+                    { IDC_HOTKEY_TOGGLE_SET, &g_toggle_mod, &g_toggle_vk, &g_toggleRegOk, Tr(L"Toggle visibility") },
+                    { IDC_HOTKEY_CYCLE_SET, &g_cycle_mod, &g_cycle_vk, &g_cycleRegOk, Tr(L"Cycle style") },
+                    { IDC_HOTKEY_PROFILE_SET, &g_profile_mod, &g_profile_vk, &g_profileRegOk, Tr(L"Next profile") },
                 };
                 bool taken = false;
                 for (auto& k : keys) {
                     if (k.setId != LOWORD(wParam) && *k.vk && *k.vk == g_capture_vk && *k.mod == g_capture_mod) {
-                        MessageBoxW(hDlg, (std::wstring(L"That shortcut is already used for \"") + k.name + L"\".").c_str(),
-                            L"Hotkey", MB_OK | MB_ICONINFORMATION);
+                        MessageBoxW(hDlg, (std::wstring(Tr(L"That shortcut is already used for \"")) + k.name + L"\".").c_str(),
+                            Tr(L"Hotkey"), MB_OK | MB_ICONINFORMATION);
                         taken = true;
                     }
                 }
@@ -4622,8 +5020,8 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
                     UpdateHotkeyLabels(hDlg);
                     if (!*k.regOk) {
                         std::wstring m = FormatHotkeyString(g_capture_mod, g_capture_vk) +
-                            L" is already taken by another application, so it won't work.\n\nPick a different shortcut.";
-                        MessageBoxW(hDlg, m.c_str(), L"Hotkey", MB_OK | MB_ICONWARNING);
+                            Tr(L" is already taken by another application, so it won't work.\n\nPick a different shortcut.");
+                        MessageBoxW(hDlg, m.c_str(), Tr(L"Hotkey"), MB_OK | MB_ICONWARNING);
                     }
                 }
             }
@@ -4646,12 +5044,12 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
 
         case IDC_RESET_DEFAULTS:
             if (MessageBoxW(GetAncestor(hDlg, GA_ROOT),
-                    L"Reset the crosshair, behavior and hotkeys to defaults?\n\n"
-                    L"Press Save to keep the reset, or Cancel to undo it.",
-                    L"Reset to defaults", MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) != IDOK)
+                    Tr(L"Reset the crosshair, behavior and hotkeys to defaults?\n\nPress Save to keep the reset, or Cancel to undo it."),
+                    Tr(L"Reset to defaults"), MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) != IDOK)
                 break;
             // Applied live only — Save persists it, Cancel restores the snapshot
             EnsureDefaultSettings();
+            g_autostart = false;
             ApplyWindowStyles();
             RegisterOverlayHotkeys();
             RenderOverlay();
@@ -4670,43 +5068,10 @@ static INT_PTR CALLBACK TabChildProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
     case WM_HSCROLL:
     {
         HWND hCtl = (HWND)lParam;
-        int pos = (int)SendMessageW(hCtl, TBM_GETPOS, 0, 0);
-
-        if (hCtl == GetDlgItem(hDlg, IDC_SIZE_SLIDER)) {
-            g_set.size = pos;
-            SetDlgItemInt(hDlg, IDC_SIZE_LABEL, pos, FALSE);
-        }
-        else if (hCtl == GetDlgItem(hDlg, IDC_THICK_SLIDER)) {
-            g_set.thickness = pos;
-            SetDlgItemInt(hDlg, IDC_THICK_LABEL, pos, FALSE);
-        }
-        else if (hCtl == GetDlgItem(hDlg, IDC_GAP_SLIDER)) {
-            g_set.gap = pos;
-            SetDlgItemInt(hDlg, IDC_GAP_LABEL, pos, FALSE);
-        }
-        else if (hCtl == GetDlgItem(hDlg, IDC_OPACITY_SLIDER)) {
-            g_set.opacity = pos;
-            SetDlgItemInt(hDlg, IDC_OPACITY_LABEL, pos, FALSE);
-        }
-        else if (hCtl == GetDlgItem(hDlg, IDC_OUTLINE_SLIDER)) {
-            g_set.outlineThickness = pos;
-            SetDlgItemInt(hDlg, IDC_OUTLINE_LABEL, pos, FALSE);
-        }
-        else if (hCtl == GetDlgItem(hDlg, IDC_DOT_SIZE_SLIDER)) {
-            g_set.dotSize = pos;
-            SetDlgItemInt(hDlg, IDC_DOT_SIZE_LABEL, pos, FALSE);
-        }
-        else if (hCtl == GetDlgItem(hDlg, IDC_CIRCLE_RADIUS_SLIDER)) {
-            g_set.circleRadius = pos;
-            SetDlgItemInt(hDlg, IDC_CIRCLE_RADIUS_LABEL, pos, FALSE);
-        }
-        else if (hCtl == GetDlgItem(hDlg, IDC_CIRCLE_THICK_SLIDER)) {
-            g_set.circleThickness = pos;
-            SetDlgItemInt(hDlg, IDC_CIRCLE_THICK_LABEL, pos, FALSE);
-        }
-        else if (hCtl == GetDlgItem(hDlg, IDC_RMB_DELAY_SLIDER)) {
-            g_set.rmbHideDelay = pos;
-            SetDlgItemInt(hDlg, IDC_RMB_DELAY_LABEL, pos, FALSE);
+        const int pos = (int)SendMessageW(hCtl, TBM_GETPOS, 0, 0);
+        if (const SliderDef* def = FindSliderDef(GetDlgCtrlID(hCtl))) {
+            if (def->get(g_set) != pos) def->set(g_set, pos);
+            SetDlgItemInt(hDlg, def->edit, pos, FALSE);
         }
 
         RefreshSettingsPreview(hDlg);
@@ -4794,6 +5159,8 @@ static void RecreateSettingsTab(HWND parent, int index)
         }
         CaptureDesignSubtree(g_hSettingsTabs[index], true);
     }
+    // The maximized layout only places the current page
+    if (index == g_settingsNav) g_hCurrentTab = g_hSettingsTabs[index];
     ApplyAdaptiveSettingsLayout(parent);
     ApplyScaledComboMetrics(g_hSettingsTabs[index]);
     LayoutOffsetEdits(g_hSettingsTabs[index]);
@@ -4892,6 +5259,9 @@ static INT_PTR CALLBACK SettingsDlgProc(HWND dlg, UINT msg, WPARAM wParam, LPARA
     case WM_INITDIALOG:
     {
         g_snapThemeDark = g_uiThemeDark;
+        g_snapLangRu = g_langRu;
+        g_autostart = IsAutostartOn();
+        TranslateTree(dlg);
         g_settingsDialogOpen = true;
         g_settingsNav = 0;
         g_hSettingsDlg = dlg;
@@ -5088,6 +5458,16 @@ static INT_PTR CALLBACK SettingsDlgProc(HWND dlg, UINT msg, WPARAM wParam, LPARA
         case IDC_NAV_LAYERS:
             SwitchTab(dlg, 3);
             return TRUE;
+        case IDC_PREVIEW_ACTUAL:
+        case IDC_PREVIEW_FIT:
+        case IDC_PREVIEW_BG:
+            if (LOWORD(wParam) == IDC_PREVIEW_BG) g_previewLight = !g_previewLight;
+            else g_previewFit = (LOWORD(wParam) == IDC_PREVIEW_FIT);
+            WriteStringToIni(L"UI", L"previewFit", g_previewFit ? L"1" : L"0");
+            WriteStringToIni(L"UI", L"previewLight", g_previewLight ? L"1" : L"0");
+            for (int id : { IDC_PREVIEW_ACTUAL, IDC_PREVIEW_FIT, IDC_PREVIEW_BG, IDC_PREVIEW })
+                InvalidateRect(GetDlgItem(dlg, id), NULL, FALSE);
+            return TRUE;
         case IDC_COLOR_BUTTON:
         {
             if (PickColorModern(dlg, &g_set.color)) {
@@ -5131,6 +5511,15 @@ static INT_PTR CALLBACK SettingsDlgProc(HWND dlg, UINT msg, WPARAM wParam, LPARA
             return TRUE;
         }
         case IDOK:
+            // Enter in a number box confirms the number instead of closing the window
+            if (GetFocus() && FindSliderDef(GetDlgCtrlID(GetFocus()))) {
+                HWND f = GetFocus();
+                if (GetParent(f) == g_hCurrentTab && GetDlgCtrlID(f) != FindSliderDef(GetDlgCtrlID(f))->slider) {
+                    SendMessageW(g_hCurrentTab, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(f), EN_KILLFOCUS), (LPARAM)f);
+                    SendMessageW(f, EM_SETSEL, 0, -1);
+                    return TRUE;
+                }
+            }
             // Enter in the profile name box saves the profile, not the whole dialog
             if (g_hCurrentTab && GetFocus() && GetFocus() == GetDlgItem(g_hCurrentTab, IDC_PROFILE_NAME)) {
                 SendMessageW(g_hCurrentTab, WM_COMMAND, MAKEWPARAM(IDC_PROFILE_ADD, BN_CLICKED), 0);
@@ -5139,6 +5528,8 @@ static INT_PTR CALLBACK SettingsDlgProc(HWND dlg, UINT msg, WPARAM wParam, LPARA
             g_settingsDialogOpen = false;
             DestroySettingsTabs();
             SaveSettingsToConfig();
+            if (!SetAutostart(g_autostart))
+                MessageBoxW(dlg, Tr(L"Couldn't change the \"Start with Windows\" setting."), L"Crosshair Overlay", MB_OK | MB_ICONWARNING);
             ApplyWindowStyles();
             RegisterOverlayHotkeys();
             EndDialog(dlg, IDOK);
@@ -5192,9 +5583,9 @@ static void PaintPreviewControl(HWND hPreview, HDC hdc,
     FillRect(mem, &rc, clear);
     DeleteObject(clear);
 
-    // Preview surface is always dark (readable crosshair in light + dark UI)
-    const COLORREF previewBg = RGB(16, 16, 20);
-    const COLORREF previewCell = RGB(42, 42, 50);
+    // Independent of the UI theme: the user picks what to check the contrast against
+    const COLORREF previewBg = g_previewLight ? RGB(226, 228, 232) : RGB(16, 16, 20);
+    const COLORREF previewCell = g_previewLight ? RGB(250, 250, 252) : RGB(42, 42, 50);
     const int radius = Ui(20);
     FillRoundRectGdi(mem, rc, radius, previewBg, previewBg);
 
@@ -5221,37 +5612,47 @@ static void PaintPreviewControl(HWND hPreview, HDC hdc,
         }
     }
 
-    int box = min(w, h);
-    int maxHalf = max(8, box / 2 - 12);
-    int previewSize = min(size, maxHalf);
-
-    int cx = w / 2;
-    int cy = h / 2;
-    int ox = max(-maxHalf, min(maxHalf, g_set.offsetX / 2));
-    int oy = max(-maxHalf, min(maxHalf, g_set.offsetY / 2));
-    cx += ox;
-    cy += oy;
-
     // Draw the crosshair opaque into its own layer, then composite it once with the
     // opacity — same model as the overlay, so the preview matches what's on screen.
     {
-        Bitmap layer(w, h, PixelFormat32bppPARGB);
+        Settings s = g_set;
+        s.mode = isPng ? Mode::PNG : Mode::SHAPE;
+        if (isPng) s.pngIndex = idx; else s.shape = (ShapeType)idx;
+        s.color = color;
+        s.size = size;
+        s.thickness = thickness;
+        s.gap = gap;
+
+        // 1:1 = real pixels, cropped at the edge. Fit = whole crosshair, zoomed by whole
+        // steps when small (so single pixels are visible) or shrunk when too large.
+        int lw = w, lh = h;
+        int cx = w / 2, cy = h / 2;
+        float zoom = 1.f;
+        if (g_previewFit) {
+            const int half = CrosshairHalfExtent(s) + 2;
+            lw = lh = half * 2;
+            cx = cy = half;
+            zoom = (float)max(16, min(w, h) - Ui(24)) / (float)lw;
+            if (zoom >= 1.f) zoom = (float)min(12, (int)zoom);
+        }
+        else {
+            const int lim = max(8, min(w, h) / 2 - 12);
+            cx += max(-lim, min(lim, g_set.offsetX / 2));
+            cy += max(-lim, min(lim, g_set.offsetY / 2));
+        }
+
+        Bitmap layer(lw, lh, PixelFormat32bppPARGB);
         {
             Graphics lg(&layer);
             lg.Clear(Color(0, 0, 0, 0));
             lg.SetCompositingQuality(CompositingQualityHighQuality);
-            Settings s = g_set;
-            s.mode = isPng ? Mode::PNG : Mode::SHAPE;
-            if (isPng) s.pngIndex = idx; else s.shape = (ShapeType)idx;
-            s.color = color;
-            s.size = isPng ? min(size, max(1, min(w, h) - 24)) : previewSize;
-            s.thickness = thickness;
-            s.gap = gap;
             DrawCrosshairOpaque(lg, cx, cy, s);
         }
 
         Graphics g(mem);
         g.SetClip(Rect(Ui(4), Ui(4), w - Ui(8), h - Ui(8)));
+        g.SetPixelOffsetMode(PixelOffsetModeHalf);
+        g.SetInterpolationMode(zoom >= 1.f ? InterpolationModeNearestNeighbor : InterpolationModeHighQualityBicubic);
         const REAL a = (REAL)max(0, min(255, opacity)) / 255.f;
         ColorMatrix cm = {
             1, 0, 0, 0, 0,
@@ -5262,7 +5663,8 @@ static void PaintPreviewControl(HWND hPreview, HDC hdc,
         };
         ImageAttributes ia;
         ia.SetColorMatrix(&cm, ColorMatrixFlagsDefault, ColorAdjustTypeBitmap);
-        g.DrawImage(&layer, Rect(0, 0, w, h), 0, 0, w, h, UnitPixel, &ia);
+        const int dw = (int)(lw * zoom), dh = (int)(lh * zoom);
+        g.DrawImage(&layer, Rect((w - dw) / 2, (h - dh) / 2, dw, dh), 0, 0, lw, lh, UnitPixel, &ia);
     }
 
     BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
@@ -5386,10 +5788,10 @@ static void ShowTrayMenu(HWND hwnd)
         {
             UINT flags = MF_STRING;
             if (i == (int)g_set.shape) flags |= MF_CHECKED;
-            InsertMenuW(hSub, -1, flags, TRAY_ID_BASE + 100 + i, g_shapeNames[i].c_str());
+            InsertMenuW(hSub, -1, flags, TRAY_ID_BASE + 100 + i, Tr(g_shapeNames[i].c_str()));
         }
     }
-    InsertMenuW(hMenu, -1, MF_POPUP, (UINT_PTR)hSub, L"Crosshair");
+    InsertMenuW(hMenu, -1, MF_POPUP, (UINT_PTR)hSub, Tr(L"Crosshair"));
     const std::vector<std::wstring> profiles = ListProfiles();
     if (!profiles.empty()) {
         HMENU hProf = CreatePopupMenu(); // destroyed together with hMenu
@@ -5400,13 +5802,13 @@ static void ShowTrayMenu(HWND hwnd)
             InsertMenuW(hProf, -1, MF_BYPOSITION | MF_STRING | (i == active ? MF_CHECKED : 0),
                 TRAY_PROFILE_BASE + i, label.c_str());
         }
-        InsertMenuW(hMenu, -1, MF_BYPOSITION | MF_POPUP, (UINT_PTR)hProf, L"Profiles");
+        InsertMenuW(hMenu, -1, MF_BYPOSITION | MF_POPUP, (UINT_PTR)hProf, Tr(L"Profiles"));
     }
     InsertMenuW(hMenu, -1, MF_SEPARATOR, 0, NULL);
     InsertMenuW(hMenu, -1, MF_BYPOSITION | MF_STRING, TRAY_SHOW_HIDE,
-        g_visible ? L"Hide Overlay" : L"Show Overlay");
-    InsertMenuW(hMenu, -1, MF_STRING, TRAY_SETTINGS, L"Settings");
-    InsertMenuW(hMenu, -1, MF_STRING, TRAY_EXIT, L"Exit");
+        g_visible ? Tr(L"Hide Overlay") : Tr(L"Show Overlay"));
+    InsertMenuW(hMenu, -1, MF_STRING, TRAY_SETTINGS, Tr(L"Settings"));
+    InsertMenuW(hMenu, -1, MF_STRING, TRAY_EXIT, Tr(L"Exit"));
 
     SetForegroundWindow(hwnd);
     int cmd = TrackPopupMenu(hMenu, TPM_RIGHTBUTTON | TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, NULL);

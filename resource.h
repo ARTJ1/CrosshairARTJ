@@ -123,5 +123,18 @@
 #define IDC_SEC_CIRCLE          4121
 #define IDC_SEC_HOTKEY3         4122
 #define IDC_SEC_SHARE           4123
+#define IDC_SEC_LANG            4124
+
+#define IDC_THICK_TEXT          4130
+#define IDC_GAP_TEXT            4131
+#define IDC_OUTLINE_ON_TEXT     4132
+#define IDC_OUTLINE_W_TEXT      4133
+
+#define IDC_PREVIEW_ACTUAL      4140
+#define IDC_PREVIEW_FIT         4141
+#define IDC_PREVIEW_BG          4142
+#define IDC_LANG_EN             4143
+#define IDC_LANG_RU             4144
+#define IDC_AUTOSTART           4145
 
 #define IDC_TABCTRL        IDC_CONTENT_HOST
